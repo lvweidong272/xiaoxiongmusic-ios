@@ -7,6 +7,13 @@ enum LXOutput {
     case lyrics(String)
 }
 
+/// Reuse WebKit's volatile data store only for one installed source. Every
+/// action still has a fresh page, script bridge, worker and cancellation scope.
+@MainActor
+final class LXWebSession {
+    lazy var dataStore = WKWebsiteDataStore.nonPersistent()
+}
+
 /// One job owns its page, worker, timer and network requests. A bad script can be
 /// terminated without waiting for its JS event loop or invalidating another song.
 @MainActor
@@ -20,6 +27,8 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     private let timeout: Duration
+    private let hostTimeout: Duration
+    private let session: LXWebSession
     private let transport: LXTransport
     private let origin = URL(string: "https://lx.bearmusic.invalid/")
     private var webView: WKWebView?
@@ -35,9 +44,19 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var requestCount = 0
     private var phase = "starting"
 
-    init(timeout: Duration, transport: LXTransport,
+    init(timeout: Duration, transport: LXTransport, session: LXWebSession? = nil,
+         hostTimeout: Duration? = nil,
          launch: (@MainActor (WKWebView, URL?) -> Void)? = nil) {
         self.timeout = timeout
+        self.session = session ?? LXWebSession()
+        // On an idle device the local document loads in milliseconds. A cold
+        // Simulator may have to schedule WebContent and Network processes first.
+        // Never charge that startup time to the script's execution budget.
+        #if targetEnvironment(simulator)
+        self.hostTimeout = hostTimeout ?? .seconds(60)
+        #else
+        self.hostTimeout = hostTimeout ?? min(timeout, .seconds(8))
+        #endif
         self.transport = transport
         self.launch = launch
     }
@@ -50,10 +69,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 result = continuation
-                timer = Task { [weak self, timeout] in
-                    do { try await Task.sleep(for: timeout) } catch { return }
-                    self?.finish(.failure(LXError.timeout))
-                }
+                armDeadline(hostTimeout)
                 loadHost()
             }
         } onCancel: {
@@ -65,9 +81,19 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         finish(.failure(CancellationError()))
     }
 
+    private func armDeadline(_ duration: Duration) {
+        timer?.cancel()
+        let deadline = ContinuousClock.now.advanced(by: duration)
+        timer = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.finish(.failure(LXError.timeout))
+        }
+    }
+
     private func loadHost() {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = session.dataStore
         config.preferences.inactiveSchedulingPolicy = .none
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.userContentController.add(self, name: "lxEvent")
@@ -78,9 +104,12 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         // Recreate a stalled, empty WebKit host once, inside the original deadline.
         // Never replay an executed worker or issue a duplicate script request.
         if !retriedHost {
-            startup = Task { [weak self, weak page, timeout] in
-                do { try await Task.sleep(for: min(.seconds(5), timeout / 3)) } catch { return }
+            startup = Task { [weak self, weak page, hostTimeout] in
+                do { try await Task.sleep(for: min(.seconds(5), hostTimeout / 2)) } catch { return }
                 guard let self, let page, self.webView === page, !self.payload.isEmpty else { return }
+                // Do not tear down a still-loading WebContent process. Retrying
+                // from scratch on a slow simulator makes the cold start worse.
+                guard !page.isLoading, page.url != self.origin else { return }
                 self.retryHostOrFail()
             }
         }
@@ -105,6 +134,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard self.webView === webView, !payload.isEmpty, result != nil else { return }
         startup?.cancel()
+        armDeadline(timeout)
         phase = "starting worker"
         evaluate(LXJavaScript.host, arguments: ["workerCode": LXJavaScript.worker, "payload": payload])
         payload = [:]

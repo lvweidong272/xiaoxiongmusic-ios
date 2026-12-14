@@ -56,6 +56,18 @@ final class LXIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testHostThatNeverStartsCannotWaitForTheScriptDeadline() async throws {
+        var launches = 0
+        let job = LXInvocation(timeout: .seconds(15), transport: Self.transport,
+                               hostTimeout: .milliseconds(600)) { _, _ in launches += 1 }
+        do {
+            _ = try await job.run(LXDefinition(script: Self.sample), request: nil)
+            XCTFail("A blank host cannot execute a source")
+        } catch LXError.timeout {}
+        XCTAssertTrue((1...2).contains(launches))
+    }
+
+    @MainActor
     func testStalledEmptyHostRestartsBeforeSendingTheSameQualityRequest() async throws {
         var launches = 0
         let invocation = LXInvocation(timeout: .seconds(15), transport: Self.transport) { page, origin in

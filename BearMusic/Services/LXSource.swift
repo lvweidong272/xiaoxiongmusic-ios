@@ -100,6 +100,7 @@ final class LXSource: ObservableObject {
     private let timeout: Duration
     private let transport: LXTransport
     private var definition: LXDefinition?
+    private var session = LXWebSession()
     private var pendingInstall: LXInvocation?
     private var active: [UUID: LXInvocation] = [:]
 
@@ -126,7 +127,8 @@ final class LXSource: ObservableObject {
         try Task.checkCancellation()
         var candidate = try LXDefinition(script: script)
         pendingInstall?.cancel()
-        let job = LXInvocation(timeout: timeout, transport: transport)
+        let candidateSession = LXWebSession()
+        let job = LXInvocation(timeout: timeout, transport: transport, session: candidateSession)
         pendingInstall = job
         defer { if pendingInstall === job { pendingInstall = nil } }
         let result = try await job.run(candidate, request: nil)
@@ -142,6 +144,7 @@ final class LXSource: ObservableObject {
         try folder.setResourceValues(flags)
         try JSONEncoder().encode(candidate).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         cancelActive()
+        session = candidateSession
         definition = candidate
         name = candidate.metadata["name"]
         sources = declared
@@ -151,6 +154,7 @@ final class LXSource: ObservableObject {
         pendingInstall?.cancel()
         pendingInstall = nil
         cancelActive()
+        session = LXWebSession()
         try? FileManager.default.removeItem(at: file)
         definition = nil
         name = nil
@@ -172,7 +176,7 @@ final class LXSource: ObservableObject {
         let request = try definition.request(for: track, quality: quality)
         guard active.count < 4 else { throw LXError.busy }
         let id = UUID()
-        let job = LXInvocation(timeout: timeout, transport: transport)
+        let job = LXInvocation(timeout: timeout, transport: transport, session: session)
         active[id] = job
         defer { active[id] = nil }
         let result = try await job.run(definition, request: request)
