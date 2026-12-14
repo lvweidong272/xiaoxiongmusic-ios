@@ -52,6 +52,8 @@ final class PlayerEngine: NSObject, ObservableObject {
     var onEnded: (() -> Void)?
     var onPlaybackChange: ((Bool) -> Void)?
     var onStreamFailure: ((Track, URL, Double) -> Void)?
+    var onFeedback: ((Track, Bool, Bool) -> Void)?
+    var feedbackState: ((Track) -> (liked: Bool, disliked: Bool))?
 
     private let session = AVAudioSession.sharedInstance()
     private let controls = NowPlayingController()
@@ -445,8 +447,14 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func updateNowPlaying(refreshMetadata: Bool = false) {
         guard let current else { return }
+        refreshFeedback()
         controls.update(track: current, elapsed: elapsed, duration: duration, isPlaying: isPlaying,
                         refreshMetadata: refreshMetadata)
+    }
+
+    func refreshFeedback() {
+        guard let current, let state = feedbackState?(current) else { return }
+        controls.updateFeedback(liked: state.liked, disliked: state.disliked)
     }
 
     private func deactivateSession() {

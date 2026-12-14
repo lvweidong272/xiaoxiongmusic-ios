@@ -127,7 +127,22 @@ actor AudioImporter {
             else { throw Problem.lyrics }
             return text
         }
+        try FileManager.default.createDirectory(at: LibraryFiles.folder(for: track.id, at: root), withIntermediateDirectories: true)
         try source.write(to: LibraryFiles.lyricsURL(for: track, at: root), atomically: true, encoding: .utf8)
+    }
+
+    func importCover(_ url: URL, for track: Track) throws {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let jpeg: Data = try coordinatedRead(url) { fileURL in
+            let file = try FileHandle(forReadingFrom: fileURL)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: 15_000_001)
+            guard let image = MetadataRepair.thumbnail(data) else { throw Problem.unreadable }
+            return image
+        }
+        try FileManager.default.createDirectory(at: LibraryFiles.folder(for: track.id, at: root), withIntermediateDirectories: true)
+        try jpeg.write(to: LibraryFiles.artworkURL(for: track, at: root), options: .atomic)
     }
 
     private func coordinatedRead<T>(_ url: URL, body: (URL) throws -> T) throws -> T {

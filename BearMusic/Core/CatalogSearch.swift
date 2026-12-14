@@ -55,6 +55,36 @@ enum CatalogSearch {
         return result.tracks
     }
 
+    /// The search response may include an album ID with no image. Resolve one
+    /// page of artwork in a single request, keyed by ID rather than result order.
+    static func cloudCovers(for ids: [String]) async -> [String: String] {
+        let keys = Array(ids.prefix(pageSize)).filter { id in
+            (1...20).contains(id.count) && id.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+        guard let first = keys.first, !Task.isCancelled,
+              var parts = URLComponents(string: "https://music.163.com/api/song/detail/") else { return [:] }
+        parts.queryItems = [URLQueryItem(name: "id", value: first),
+                            URLQueryItem(name: "ids", value: "[" + keys.joined(separator: ",") + "]")]
+        guard let url = parts.url,
+              let (data, response) = try? await session.data(for: URLRequest(url: url, timeoutInterval: 5)),
+              !Task.isCancelled, response.url?.scheme == "https",
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return [:] }
+        return decodeCovers(data, requested: Set(keys))
+    }
+
+    static func decodeCovers(_ data: Data, requested: Set<String>) -> [String: String] {
+        guard data.count <= 2_097_152,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? Object,
+              let rows = root["songs"] as? [Object] else { return [:] }
+        var urls: [String: String] = [:]
+        for row in rows.prefix(pageSize) {
+            let id = text(row["id"])
+            guard requested.contains(id), let cover = imageURL(text(object(row["album"])["picUrl"])) else { continue }
+            urls[id] = cover
+        }
+        return urls
+    }
+
     static func makeRequest(_ term: String, source: String, page: Int, cursor: String? = nil) throws -> URLRequest {
         guard (1...1_000).contains(page), !term.isEmpty, term.utf8.count <= 512 else {
             throw Failure.invalidQuery
@@ -168,6 +198,7 @@ enum CatalogSearch {
             title = text(row["SongName"])
             artist = text(row["SingerName"])
             album = text(row["AlbumName"])
+            cover = text(row["AlbumImage"], row["Image"]).replacingOccurrences(of: "{size}", with: "400")
             duration = seconds(row["Duration"])
             extra = ["hash": id, "audioID": text(row["Audioid"]), "songID": text(row["SongID"]),
                      "albumID": text(row["AlbumID"]), "mixSongID": text(row["MixSongID"], row["ID"])]
@@ -275,9 +306,13 @@ enum CatalogSearch {
 
     private static func imageURL(_ raw: String) -> String? {
         let value = raw.hasPrefix("//") ? "https:" + raw : raw
-        guard var parts = URLComponents(string: value), parts.host != nil,
+        guard var parts = URLComponents(string: value), let host = parts.host?.lowercased(),
               parts.user == nil, parts.password == nil,
+              parts.port == nil || parts.port == 443,
               parts.scheme == "https" || parts.scheme == "http" else { return nil }
+        let providers = ["kuwo.cn", "kugou.com", "music.126.net", "music.163.com", "gtimg.cn",
+                         "qpic.cn", "douyinpic.com", "qishui.com", "hdslb.com", "migu.cn"]
+        guard providers.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return nil }
         parts.scheme = "https"
         return parts.url?.absoluteString
     }

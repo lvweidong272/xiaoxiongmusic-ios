@@ -53,12 +53,14 @@ struct SourceConfig: Equatable, Codable, Sendable {
     var version = "1.1"
     var lines = SourceLine.defaults
     var subscription: String?
+    var audioEndpoint: String?
     var quality = SoundQuality.auto
     var preload = true
     var cacheMB = 512
     var repair = true
     var lastCheck: Date?
     var active: [SourceLine] { lines.filter(\.enabled) }
+    var endpointSources: Set<String> { audioEndpoint == nil ? [] : AudioEndpoint.supported }
 
     enum Issue: LocalizedError {
         case invalid, empty, tooLarge

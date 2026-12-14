@@ -9,6 +9,28 @@ final class ImportIntegrationTests: XCTestCase {
         return path
     }
 
+    func testRemoteTrackWithNoDirectoryCanReceiveLocalLyricsAndCover() async throws {
+        let root = try tempFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var song = Track(title: "新歌", artist: "歌手", album: "", filename: "", duration: 60)
+        song.online = OnlineSong(source: "wy", songID: "99")
+        let importer = AudioImporter(root: root)
+        let text = root.appendingPathComponent("local.lrc")
+        try "[00:01.00]本机歌词".write(to: text, atomically: true, encoding: .utf8)
+        let result = await importer.read([text], existing: [song], lyricsFor: song)
+        XCTAssertTrue(result.lyrics.contains(song.id))
+        let image = try XCTUnwrap(Bundle.main.url(forResource: "Starlight", withExtension: "jpg"))
+        try await importer.importCover(image, for: song)
+        let saved = LibraryFiles.artworkURL(for: song, at: root)
+        let before = try Data(contentsOf: saved)
+        XCTAssertGreaterThan(before.count, 1_000)
+        do {
+            try await importer.importCover(text, for: song)
+            XCTFail("Invalid artwork replaced a valid cover")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: saved), before)
+    }
+
     func testBundledSampleAndLyricsTimeline() async throws {
         let root = try tempFolder()
         defer { try? FileManager.default.removeItem(at: root) }

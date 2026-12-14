@@ -3,6 +3,34 @@ import XCTest
 @testable import BearMusic
 
 final class OnlineIntegrationTests: XCTestCase {
+    @MainActor
+    func testAuthorizedEndpointUsesSelectedQualityOnEachOfFiveSources() async throws {
+        let endpoint = "https://service.example.org/v1/music/resolve-url"
+        let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.org") }, send: { request in
+            XCTAssertEqual(request.url?.absoluteString, endpoint)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            let fields = try JSONDecoder().decode(AudioEndpoint.Request.self, from: XCTUnwrap(request.httpBody))
+            XCTAssertEqual(fields.rid, "42")
+            XCTAssertEqual(fields.level, "lossless")
+            return LXResponse(statusCode: 200, headers: [:],
+                body: "{\"code\":0,\"data\":{\"url\":\"https://media.example.org/\(fields.source).flac\",\"level\":\"lossless\"}}")
+        })
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        var config = SourceConfig()
+        config.audioEndpoint = endpoint
+        config.cacheMB = 0
+        config.quality = .lossless
+        for source in config.active {
+            let item = try await PlaybackResolver.find(song(source.id), config: config, lx: lx, constrained: false,
+                offline: false, endpointTransport: transport) { $0 }
+            XCTAssertEqual(item.source, source.id)
+            XCTAssertEqual(item.quality, "lossless")
+            XCTAssertEqual(item.url.lastPathComponent, source.id + ".flac")
+        }
+    }
+
     private func song(_ source: String, id: String = "42") -> Track {
         var item = Track(title: "星海来信", artist: "小熊音乐", album: "", filename: "", duration: 48)
         item.online = OnlineSong(source: source, songID: id)
@@ -62,6 +90,7 @@ final class OnlineIntegrationTests: XCTestCase {
     @MainActor
     func testLXQualitySelectionAndFallbackAfterInvalidAudio() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let transport = LXTransport(isPublicHost: { $0 == "audio.example.org" }, send: { _ in
             XCTFail("This fixture only returns an address")
@@ -113,6 +142,7 @@ final class OnlineIntegrationTests: XCTestCase {
             throw XCTSkip("Public media host unavailable")
         }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let cache = AudioCache(directory: dir)
         let selected = song("wy")

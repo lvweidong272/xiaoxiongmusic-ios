@@ -22,6 +22,32 @@ final class NowPlayingController {
         bind(center.changePlaybackPositionCommand, to: engine) { player, position in
             if let position { player.seek(to: position) }
         }
+        if engine.onFeedback != nil {
+            bindFeedback(center.likeCommand, like: true, to: engine)
+            bindFeedback(center.dislikeCommand, like: false, to: engine)
+        }
+    }
+
+    private func bindFeedback(_ command: MPFeedbackCommand, like: Bool, to engine: PlayerEngine) {
+        let token = command.addTarget { @Sendable [weak engine] event in
+            guard let engine, let feedback = event as? MPFeedbackCommandEvent else { return .noSuchContent }
+            let selected = !feedback.isNegative
+            Task { @MainActor in
+                guard let item = engine.current else { return }
+                engine.onFeedback?(item, like, selected)
+            }
+            return .success
+        }
+        command.localizedTitle = like ? "喜欢" : "少推荐"
+        command.isEnabled = true
+        commands.append(AnyCancellable { command.removeTarget(token) })
+    }
+
+    func updateFeedback(liked: Bool, disliked: Bool) {
+        guard !commands.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        if center.likeCommand.isActive != liked { center.likeCommand.isActive = liked }
+        if center.dislikeCommand.isActive != disliked { center.dislikeCommand.isActive = disliked }
     }
 
     private func bind(_ command: MPRemoteCommand, to engine: PlayerEngine,
@@ -86,6 +112,7 @@ final class NowPlayingController {
         guard !commands.isEmpty else { return }
         artworkTask?.cancel()
         artworkTask = nil
+        updateFeedback(liked: false, disliked: false)
         commands.removeAll()
         trackID = nil
         info.removeAll()

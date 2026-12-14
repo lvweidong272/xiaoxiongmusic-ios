@@ -7,6 +7,7 @@ struct SourceSettingsView: View {
     @State private var showingFiles = false
     @State private var showingAddress = false
     @State private var address = ""
+    @State private var endpoint = ""
     @State private var pending: SourceImport?
     @State private var approved: SourceImport?
     @State private var confirm: DestructiveAction?
@@ -31,6 +32,7 @@ struct SourceSettingsView: View {
                 VStack(alignment: .leading, spacing: 25) {
                     overview
                     importSection
+                    endpointSection
                     lineSection
                     playbackSection
                     cacheSection
@@ -122,7 +124,10 @@ struct SourceSettingsView: View {
         }
         .preferredColorScheme(.dark)
         .tint(.polarMint)
-        .task { usage = await AudioCache.shared.sizeMB() }
+        .task {
+            endpoint = store.settings.audioEndpoint ?? ""
+            usage = await AudioCache.shared.sizeMB()
+        }
         .onDisappear { cancel() }
     }
 
@@ -220,6 +225,51 @@ struct SourceSettingsView: View {
         }
     }
 
+    private var endpointSection: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 12) {
+                note("仅在你有权使用独立取音服务时填写。服务会接收所选线路、歌曲 ID 和请求音质。普通线路配置和 LX 脚本无需填写。")
+                TextField("https://…/music/resolve-url", text: $endpoint)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(12)
+                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                HStack {
+                    Button("保存接口") {
+                        let value = endpoint
+                        run(.installing) {
+                            let link = try AudioEndpoint.endpoint(value)
+                            let approved = try await LXTransport.live.checkedURL(link.absoluteString)
+                            try Task.checkCancellation()
+                            var settings = store.settings
+                            settings.audioEndpoint = approved.absoluteString
+                            store.configure(settings)
+                            if store.message == nil { store.message = "已保存接口，播放歌曲时会检查服务响应。" }
+                        }
+                    }.buttonStyle(.borderedProminent).foregroundStyle(Color.midnight)
+                        .disabled(endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Spacer()
+                    if store.settings.audioEndpoint != nil {
+                        Button("移除接口", role: .destructive) {
+                            var settings = store.settings
+                            settings.audioEndpoint = nil
+                            store.configure(settings)
+                            endpoint = ""
+                        }.buttonStyle(.bordered)
+                    }
+                }
+                note("只接受完整 HTTPS 接口地址。客户端不发送账号、登录票据或设备签名。需要专有客户端认证的服务无法直接使用。")
+            }.padding(.top, 8)
+        } label: {
+            Label("Windows 兼容取音接口", systemImage: "network")
+                .font(.subheadline.weight(.semibold))
+            Spacer()
+            Text(store.settings.audioEndpoint == nil ? "可选" : "已设置")
+                .foregroundStyle(.secondary).font(.caption)
+        }.padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+    }
+
     private var lineSection: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
@@ -236,7 +286,8 @@ struct SourceSettingsView: View {
             card {
                 ForEach(availableLines) { line in
                     if line.id != availableLines.first?.id { Divider() }
-                    SourceLineRow(line: line, lx: store.lx, status: store.lineStatus[line.id],
+                    SourceLineRow(line: line, lx: store.lx, hasEndpoint: store.settings.endpointSources.contains(line.id),
+                                  status: store.lineStatus[line.id],
                                   enabled: lineBinding(line))
                 }
             }
@@ -427,7 +478,7 @@ struct SourceSettingsView: View {
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
                 // Networking and file errors can contain the full URL or path. Only surface controlled text.
-                if error is LXError || error is SourceConfig.Issue || error is SourceImport.Failure {
+                if error is LXError || error is SourceConfig.Issue || error is SourceImport.Failure || error is AudioEndpoint.Failure {
                     store.message = error.localizedDescription
                 } else {
                     store.message = operation == .reading ? "无法读取文件，请确认文件已下载并可访问。" : "操作失败，请检查网络连接或稍后重试。"
@@ -466,6 +517,7 @@ private struct SourceScriptSummary: View {
 private struct SourceLineRow: View {
     let line: SourceLine
     @ObservedObject var lx: LXSource
+    let hasEndpoint: Bool
     let status: String?
     @Binding var enabled: Bool
 
@@ -486,7 +538,9 @@ private struct SourceLineRow: View {
         Toggle(isOn: $enabled) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(line.name).font(.body.weight(.medium)).lineLimit(2)
-                if let qualities = lx.sources[line.id] {
+                if hasEndpoint {
+                    Text("\(provider) · 已配置取音接口").font(.caption).foregroundStyle(Color.polarMint)
+                } else if let qualities = lx.sources[line.id] {
                     let names = qualities.compactMap { quality in
                         SoundQuality.allCases.first { $0 != .auto && $0.lx == quality }?.name
                     }

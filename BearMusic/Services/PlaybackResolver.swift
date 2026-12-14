@@ -75,6 +75,7 @@ enum PlaybackResolver {
     static func find(_ track: Track, config: SourceConfig, lx: LXSource,
                      constrained: Bool, offline: Bool, ignoring badURL: URL? = nil,
                      pool: [Track] = [], limitLookup: Bool = false,
+                     endpointTransport: LXTransport = .live,
                      verify: Verify? = nil) async throws -> ResolvedAudio {
         guard let original = track.online else { throw Failure.invalid }
         try Task.checkCancellation()
@@ -96,6 +97,19 @@ enum PlaybackResolver {
         if let item = checked[original.key], item.expiry > Date(), !item.audio.cached, item.audio.url != badURL,
            item.limited == constrained, active.contains(where: { $0.id == item.audio.source }) {
             return item.audio
+        }
+        var gatewayError: AudioEndpoint.Failure?
+        if let address = config.audioEndpoint, config.endpointSources.contains(original.source) {
+            do {
+                let audio = try await resolveEndpoint(address, song: original, duration: track.duration, levels: levels,
+                                                      badURL: badURL, transport: endpointTransport, verify: verifyAudio)
+                return audio
+            } catch let error as AudioEndpoint.Failure {
+                gatewayError = error
+            } catch {
+                try Task.checkCancellation()
+                gatewayError = .restricted
+            }
         }
         if let result = try await direct(track, levels: levels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
         // Only switch editions when title, artist and running time all match.
@@ -121,7 +135,29 @@ enum PlaybackResolver {
             if let result = try await direct(exact, levels: fallbackLevels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
         }
         try Task.checkCancellation()
+        if let gatewayError { throw gatewayError }
         throw Failure.access
+    }
+
+    private static func resolveEndpoint(_ address: String, song: OnlineSong, duration: Double,
+                                        levels: [SoundQuality], badURL: URL?, transport: LXTransport,
+                                        verify: Verify) async throws -> ResolvedAudio {
+        let endpoint = try AudioEndpoint.endpoint(address)
+        for quality in levels {
+            try Task.checkCancellation()
+            let input = LXRequest(url: endpoint.absoluteString, method: "POST",
+                                  headers: ["Content-Type": "application/json", "Accept": "application/json"],
+                                  body: try AudioEndpoint.body(song, quality: quality), timeout: 8_000)
+            let response = try await transport.perform(input)
+            do {
+                let media = try AudioEndpoint.decode(status: response.statusCode, body: response.body, duration: duration)
+                let url = try await transport.checkedURL(media.url.absoluteString)
+                if url != badURL, let checked = await verify(url), checked != badURL {
+                    return ResolvedAudio(url: checked, quality: media.quality, source: song.source, cached: false)
+                }
+            } catch AudioEndpoint.Failure.unsupported { continue }
+        }
+        throw AudioEndpoint.Failure.restricted
     }
 
     private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource,

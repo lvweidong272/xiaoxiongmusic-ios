@@ -47,6 +47,7 @@ final class CatalogSearchTests: XCTestCase {
         XCTAssertEqual(tracks.first?.duration, 269)
         let kg = """
         {"status":1,"data":{"lists":[{"SongName":"海风","SingerName":"夏日","AlbumName":"海边",
+        "Image":"http://imge.kugou.com/stdmusic/{size}/song.jpg",
         "FileHash":"ABCD","Audioid":501,"MixSongID":9001,"AlbumID":"104","SongID":2,"Duration":205}]}}
         """
         let song = try XCTUnwrap(parse(kg, source: "kg").first)
@@ -54,6 +55,17 @@ final class CatalogSearchTests: XCTestCase {
         XCTAssertEqual(song.online?.extra["mixSongID"], "9001")
         XCTAssertEqual(song.online?.extra["audioID"], "501")
         XCTAssertEqual(song.online?.extra["albumID"], "104")
+        XCTAssertEqual(song.online?.cover, "https://imge.kugou.com/stdmusic/400/song.jpg")
+    }
+
+    func testBatchArtworkOnlyReturnsRequestedIDsAndKnownImageHosts() {
+        let rows = """
+        {"songs":[{"id":32,"album":{"picUrl":"http://p2.music.126.net/right.jpg"}},
+                  {"id":12,"album":{"picUrl":"https://unrelated.example.org/other.jpg"}},
+                  {"id":11,"album":{"picUrl":"https://p2.music.126.net/unrequested.jpg"}}]}
+        """
+        let images = CatalogSearch.decodeCovers(Data(rows.utf8), requested: ["12", "32"])
+        XCTAssertEqual(images, ["32": "https://p2.music.126.net/right.jpg"])
     }
 
     func testNeteaseMillisecondsAndQQMidAndCollaborators() throws {

@@ -30,6 +30,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var validation: Task<Void, Never>?
     private var requests: [Int: Task<Void, Never>] = [:]
     private var requestCount = 0
+    private var phase = "starting"
 
     init(timeout: Duration, transport: LXTransport) {
         self.timeout = timeout
@@ -50,11 +51,15 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 }
                 let config = WKWebViewConfiguration()
                 config.websiteDataStore = .nonPersistent()
+                // This web view has no window. Suspending a detached page also
+                // suspends the worker that must respond to the native caller.
+                config.preferences.inactiveSchedulingPolicy = .none
                 config.preferences.javaScriptCanOpenWindowsAutomatically = false
                 config.userContentController.add(self, name: "lxEvent")
-                let page = WKWebView(frame: .zero, configuration: config)
+                let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
                 webView = page
                 page.navigationDelegate = self
+                phase = "loading host"
                 page.loadHTMLString(LXJavaScript.html, baseURL: origin)
             }
         } onCancel: {
@@ -73,6 +78,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !payload.isEmpty, result != nil else { return }
+        phase = "starting worker"
         evaluate(LXJavaScript.host, arguments: ["workerCode": LXJavaScript.worker, "payload": payload])
         payload = [:]
     }
@@ -116,6 +122,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 finish(.success(.lyrics(text)))
             } else { finish(.failure(LXError.unavailableLyrics)) }
         case "http":
+            phase = "network request"
             guard let id = event.id, let request = event.request, requests[id] == nil,
                   requests.count < 4, requestCount < 12 else { finish(.failure(LXError.failed)); return }
             requestCount += 1
@@ -129,6 +136,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                                          "headers": response.headers, "body": response.body] as [String: Any]
                 }
                 self.evaluate(LXJavaScript.reply, arguments: ["message": reply])
+                self.phase = "response sent"
             }
         case "cancel":
             if let id = event.id { requests.removeValue(forKey: id)?.cancel() }
@@ -142,11 +150,17 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private func evaluate(_ code: String, arguments: [String: Any]) {
         webView?.callAsyncJavaScript(code, arguments: arguments, in: nil, in: .page) { [weak self] result in
             if case .failure = result { self?.finish(.failure(LXError.failed)) }
+            else if self?.phase == "starting worker" { self?.phase = "waiting for worker" }
         }
     }
 
     private func finish(_ outcome: Result<LXOutput, Error>) {
         guard let result else { return }
+        #if DEBUG
+        if case .failure(let error) = outcome, let reason = error as? LXError {
+            print("LX stage: \(phase), operation=\(action ?? "install"), result=\(reason)")
+        }
+        #endif
         self.result = nil
         timer?.cancel()
         validation?.cancel()

@@ -21,6 +21,7 @@ struct PlayerScreen: View {
     @State private var preview: Double?
     @State private var choosingFile = false
     @State private var lyricsTarget: Track?
+    @State private var coverTarget: Track?
     @State private var newPlaylist = false
     @State private var playlistName = ""
     @GestureState private var drag: CGFloat = 0
@@ -84,11 +85,16 @@ struct PlayerScreen: View {
             .presentationDragIndicator(.visible)
             .preferredColorScheme(.dark)
         }
-        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data],
-                      allowsMultipleSelection: lyricsTarget == nil) { result in
+        .fileImporter(isPresented: $choosingFile, allowedContentTypes: coverTarget == nil ? [.data] : [.image],
+                      allowsMultipleSelection: lyricsTarget == nil && coverTarget == nil) { result in
             let target = lyricsTarget
             switch result {
-            case .success(let urls): Task { await store.importFiles(urls, lyricsFor: target) }
+            case .success(let urls):
+                if let item = coverTarget, let url = urls.first {
+                    Task { await store.importCover(url, for: item) }
+                } else {
+                    Task { await store.importFiles(urls, lyricsFor: target) }
+                }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled { store.message = "无法打开所选文件。" }
             }
@@ -327,6 +333,11 @@ struct PlayerScreen: View {
                 if !store.playbackLabel.isEmpty { Text(store.playbackLabel) }
                 Button("搜索其他版本", systemImage: "magnifyingglass") { search(track.title) }
                 Button("补齐歌曲资料", systemImage: "wand.and.stars") { store.repairCurrent() }
+                Button("从文件更换封面", systemImage: "photo") {
+                    coverTarget = track
+                    lyricsTarget = nil
+                    choosingFile = true
+                }
                 Button("导入 LRC 歌词", systemImage: "quote.bubble") { chooseFiles(lyricsFor: track) }
                 Button("导入本地音乐", systemImage: "folder") { chooseFiles() }
                 Button("音源与缓存", systemImage: "slider.horizontal.3") { page = .sources }
@@ -401,6 +412,7 @@ struct PlayerScreen: View {
     }
 
     private func chooseFiles(lyricsFor track: Track? = nil) {
+        coverTarget = nil
         lyricsTarget = track
         choosingFile = true
     }

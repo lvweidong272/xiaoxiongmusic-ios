@@ -57,6 +57,7 @@ final class LXIntegrationTests: XCTestCase {
     @MainActor
     func testInstallResolveLyricsRollbackAndRemove() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = LXSource(directory: directory, transport: Self.transport)
         try await source.install(Self.sample)
@@ -84,6 +85,7 @@ final class LXIntegrationTests: XCTestCase {
     @MainActor
     func testUnsafePlaybackResultAndInvalidManifest() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = LXSource(directory: directory, transport: Self.transport)
         try await source.install(Self.sample + "\nlx.on(lx.EVENT_NAMES.request, async () => 'file:///local.mp3')")
@@ -101,6 +103,7 @@ final class LXIntegrationTests: XCTestCase {
     @MainActor
     func testUnresponsiveScriptAndCancellationAreBounded() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = LXSource(directory: directory, timeout: .seconds(2), transport: Self.transport)
         do {

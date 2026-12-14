@@ -289,7 +289,7 @@ enum MetadataRepair {
         return validLyrics(lines.joined(separator: "\n"))
     }
 
-    private static func thumbnail(_ data: Data?) -> Data? {
+    static func thumbnail(_ data: Data?) -> Data? {
         #if canImport(UIKit)
         guard let data, data.count <= 15_000_000,
               let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }

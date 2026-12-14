@@ -38,6 +38,8 @@ for pattern in [r"Test Case .*testPublicFixtureStreamAndCache.* (?:passed|skippe
     for line in [s for s in log if re.search(pattern, s)][-1:]:
         emit(line)
 if failed:
+    for diagnostic in list(dict.fromkeys(s for s in log if s.startswith("LX stage:")))[:5]:
+        emit(diagnostic, "warning")
     for pattern in [r"\.swift:\d+(:\d+)?: (fatal )?error:|:\s+error: -\[|XCTAssert\w+ failed",
                     r"^Test Case .* failed \(|^error:|^xcodebuild: error:|^Missing compiled|^Expected |^No compatible",
                     r"timed out|encountered an error|^Testing failed:|^\*\* .* FAILED \*\*"]:

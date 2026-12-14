@@ -12,7 +12,8 @@ struct SearchView: View {
     @State private var matches = [Track]()
     @State private var matchedTerm = ""
     @State private var loading = Set<String>()
-    @State private var supported = Set<String>()
+    @State private var lxSources = Set<String>()
+    private var supported: Set<String> { lxSources.union(["wy"]).union(store.settings.endpointSources) }
     @State private var showingSettings = false
     @State private var checked = Set<String>()
     @State private var playable: [String: String] = [:]
@@ -44,6 +45,12 @@ struct SearchView: View {
             for group in groups where index < group.count { tracks.append(group[index]) }
         }
         return tracks
+    }
+
+    private var coverIDs: [String] {
+        guard store.settings.repair, request.targets.contains("wy"), !store.connection.constrained,
+              !store.connection.offline else { return [] }
+        return (pages["wy"]?.tracks.suffix(20) ?? []).compactMap { $0.online?.songID }
     }
 
     var body: some View {
@@ -96,7 +103,7 @@ struct SearchView: View {
         .onAppear { if term.isEmpty { editing = true } }
         .onDisappear { resetChecks() }
         .onReceive(store.lx.$sources) { sources in
-            supported = Set(sources.keys).union(["wy"])
+            lxSources = Set(sources.keys)
         }
         .onChange(of: search.enabled) { _, enabled in
             resetChecks()
@@ -104,6 +111,18 @@ struct SearchView: View {
             if case .line(let id) = scope, !enabled.contains(id) { select(.all) }
         }
         .task(id: search) { await run(search) }
+        .task(id: coverIDs) {
+            let ids = coverIDs
+            guard !ids.isEmpty else { return }
+            let covers = await CatalogSearch.cloudCovers(for: ids)
+            guard !Task.isCancelled, !covers.isEmpty, var page = pages["wy"] else { return }
+            for i in page.tracks.indices {
+                if let song = page.tracks[i].online, song.cover == nil, let url = covers[song.songID] {
+                    page.tracks[i].online?.cover = url
+                }
+            }
+            pages["wy"] = page
+        }
         .onChange(of: store.settings.quality) { _, _ in resetChecks() }
         .task(id: local) {
             let found = await local.find()
@@ -492,7 +511,7 @@ struct SearchView: View {
                 close()
             } label: {
                 HStack(spacing: 12) {
-                    SearchCover(track: saved ?? track, remote: track.online?.cover)
+                    SearchCover(track: saved ?? track, remote: store.connection.constrained ? nil : track.online?.cover)
                         .frame(width: 54, height: 54)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                     VStack(alignment: .leading, spacing: 4) {
@@ -705,7 +724,7 @@ private struct SearchCover: View {
 
     var body: some View {
         if let remote, let url = URL(string: remote), url.scheme?.lowercased() == "https" {
-            AsyncImage(url: url) { phase in
+            AsyncImage(url: thumbnail(url)) { phase in
                 if case .success(let image) = phase {
                     image.resizable().scaledToFill()
                 } else {
@@ -715,6 +734,11 @@ private struct SearchCover: View {
         } else {
             ArtworkView(track: track, thumbnail: true)
         }
+    }
+
+    private func thumbnail(_ url: URL) -> URL {
+        guard url.host?.hasSuffix(".music.126.net") == true, url.query == nil else { return url }
+        return url.appending(queryItems: [URLQueryItem(name: "param", value: "200y200")])
     }
 
     private var fallback: some View {

@@ -52,6 +52,17 @@ final class MusicStore: ObservableObject {
         player.onEnded = { [weak self] in self?.next(automatic: true) }
         player.onPlaybackChange = { [weak self] in self?.playbackChanged($0) }
         player.onStreamFailure = { [weak self] in self?.recover($0, failedURL: $1, position: $2) }
+        player.feedbackState = { [weak self] item in
+            (self?.library.isFavorite(item) == true, self?.library.isDisliked(item) == true)
+        }
+        player.onFeedback = { [weak self] item, like, selected in
+            guard let self, self.library.current?.id == item.id else { return }
+            if like {
+                if self.library.isFavorite(item) != selected { self.toggleFavorite(item) }
+            } else if self.library.isDisliked(item) != selected {
+                self.toggleDislike(item)
+            }
+        }
         if let data = try? Data(contentsOf: configFile),
            let existing = try? JSONDecoder().decode(SourceConfig.self, from: data) {
             settings = existing
@@ -131,6 +142,7 @@ final class MusicStore: ObservableObject {
         var candidates = [track]
         for candidate in ordered {
             guard let song = candidate.online, song.source == "wy" || lx.sources[song.source] != nil ||
+                  settings.endpointSources.contains(song.source) ||
                   song.source == track.online?.source else { continue }
             if candidates.contains(where: { $0.online?.key == song.key || SongMatch.sameRecording($0, candidate) }) { continue }
             candidates.append(candidate)
@@ -221,12 +233,14 @@ final class MusicStore: ObservableObject {
     func toggleFavorite(_ track: Track) {
         guard let item = saved(track) ?? collect([track]).first else { return }
         library.toggleFavorite(item)
+        player.refreshFeedback()
         savePosition()
     }
 
     func toggleDislike(_ track: Track) {
         guard let item = saved(track) ?? collect([track]).first else { return }
         library.toggleDislike(item)
+        player.refreshFeedback()
         savePosition()
         if library.isDisliked(item), library.current?.id == item.id, radioMode != nil {
             if library.queue.ids.count > 1 { next() }
@@ -481,13 +495,13 @@ final class MusicStore: ObservableObject {
             cacheIfNeeded()
         }
         if old.repair != config.repair, let current = library.current { repair(current) }
-        if old.quality != config.quality || old.lines != config.lines {
+        if old.quality != config.quality || old.lines != config.lines || old.audioEndpoint != config.audioEndpoint {
             PlaybackResolver.invalidateChecks()
             invalidatePreload()
             let activeSource = currentAudio?.source ?? library.current?.online?.source
             let disabled = !config.active.contains(where: { $0.id == activeSource })
             if old.quality != config.quality { cachedQueue = false }
-            let needsSwitch = old.quality != config.quality || disabled || resolving
+            let needsSwitch = old.quality != config.quality || old.audioEndpoint != config.audioEndpoint || disabled || resolving
             if needsSwitch, library.current?.online != nil, player.wantsPlayback || resolving {
                 savePosition()
                 activate()
@@ -571,7 +585,9 @@ final class MusicStore: ObservableObject {
                !library.isFavorite(item) { return false }
             return query.isEmpty || [item.title, item.artist, item.genre ?? ""].joined(separator: " ").localizedCaseInsensitiveContains(query)
         }
-        let network = settings.active.filter { $0.id == "wy" || lx.sources[$0.id] != nil }
+        let network = settings.active.filter {
+            $0.id == "wy" || lx.sources[$0.id] != nil || settings.endpointSources.contains($0.id)
+        }
         guard mode != .favorites, !connection.offline, let source = network.first(where: { $0.id == "wy" }) ?? network.first else {
             tune(local, mode: mode, mood: mood)
             return
@@ -715,6 +731,19 @@ final class MusicStore: ObservableObject {
             }
         } catch {
             message = "移除歌曲时遇到问题。\(error.localizedDescription)"
+        }
+    }
+
+    func importCover(_ url: URL, for track: Track) async {
+        guard !isImporting, canWrite, library.track(track.id) != nil else { return }
+        isImporting = true
+        defer { isImporting = false }
+        do {
+            try await importer.importCover(url, for: track)
+            artworkRevision += 1
+            if let saved = library.track(track.id) { player.refreshMetadata(saved) }
+        } catch {
+            message = "封面没有更改。请选择可读取且不超过 15 MB 的图片。"
         }
     }
 
