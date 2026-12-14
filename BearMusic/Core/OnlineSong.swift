@@ -14,6 +14,33 @@ struct OnlineSong: Codable, Hashable, Sendable {
 /// Preserve search rank within each group. A catalog with its own resolver must
 /// not crowd out every result that needs a matching recording on another line.
 enum PlaybackCheckBatch {
+    /// Prefer full-stream offers over unknown or explicitly restricted songs.
+    /// Verify each recording only once before spending bandwidth on duplicates.
+    static func suggested(in songs: [Track], offers: [String: CloudAudio], direct: Set<String>,
+                          checked: Set<String>, limited: Bool) -> [Track] {
+        let offered = songs.filter {
+            guard let song = $0.online, song.source == "wy",
+                  case .available = offers[song.songID] else { return false }
+            return true
+        }
+        guard !offered.isEmpty else { return next(in: songs, direct: direct, checked: checked, limited: limited) }
+        var unique = [Track]()
+        var alternate = [Track]()
+        for track in songs {
+            guard let song = track.online, !checked.contains(song.key) else { continue }
+            if unique.contains(where: { SongMatch.sameRecording($0, track) }) { continue }
+            if song.source == "wy" {
+                if case .available = offers[song.songID] { unique.append(track) }
+            } else if direct.contains(song.source) || offered.contains(where: { SongMatch.sameRecording($0, track) }) {
+                unique.append(track)
+            } else { alternate.append(track) }
+            if unique.count == (limited ? 4 : 8) { break }
+        }
+        if unique.isEmpty { return next(in: songs, direct: direct, checked: checked, limited: limited) }
+        let count = (limited ? 4 : 8) - unique.count
+        return unique + alternate.prefix(min(count, limited ? 2 : 4))
+    }
+
     static func next(in songs: [Track], direct: Set<String>, checked: Set<String>, limited: Bool) -> [Track] {
         var seen = checked
         var primary = [Track]()

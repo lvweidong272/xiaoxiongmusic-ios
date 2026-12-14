@@ -20,18 +20,27 @@ struct RepairResult: Sendable {
 enum MetadataRepair {
     private typealias Object = [String: Any]
     typealias Fetch = @Sendable (URL, Int) async -> Data?
+    typealias EarlyLyrics = @MainActor @Sendable (String) -> Void
 
     static func repair(_ track: Track, needsLyrics: Bool, needsCover: Bool, allowLookup: Bool) async -> RepairResult {
-        await repair(track, needsLyrics: needsLyrics, needsCover: needsCover, allowLookup: allowLookup) {
+        await repair(track, needsLyrics: needsLyrics, needsCover: needsCover, allowLookup: allowLookup,
+                     activeSources: SourceLine.defaults.filter(\.enabled).map(\.id))
+    }
+
+    static func repair(_ track: Track, needsLyrics: Bool, needsCover: Bool, allowLookup: Bool,
+                       activeSources: [String], onLyrics: EarlyLyrics? = nil) async -> RepairResult {
+        await repair(track, needsLyrics: needsLyrics, needsCover: needsCover,
+                     allowLookup: allowLookup, activeSources: activeSources, onLyrics: onLyrics) {
             await MetadataHTTP.fetch($0, limit: $1)
         }
     }
 
     static func repair(_ track: Track, needsLyrics: Bool, needsCover: Bool,
-                       allowLookup: Bool, fetch: @escaping Fetch) async -> RepairResult {
+                       allowLookup: Bool, activeSources: [String]? = nil,
+                       onLyrics: EarlyLyrics? = nil, fetch: @escaping Fetch) async -> RepairResult {
         var result = RepairResult(track: track)
         guard !Task.isCancelled else { return result }
-        if needsLyrics { result.lyrics = validLyrics(track.online?.lyric) }
+        if needsLyrics { result.lyrics = LyricsLookup.validLyrics(track.online?.lyric) }
         #if canImport(AVFoundation)
         if track.online == nil {
             await readTags(into: &result, needsLyrics: needsLyrics, needsCover: needsCover)
@@ -39,6 +48,17 @@ enum MetadataRepair {
         #endif
         guard allowLookup, !Task.isCancelled else { return result }
 
+        // Independent deadlines keep a missing artwork URL or slow metadata endpoint
+        // from using up the time available to retrieve synchronized lyrics.
+        let original = result.track
+        let requested = needsLyrics && result.lyrics == nil
+        let sources = activeSources ?? [track.online?.source].compactMap { $0 }
+        async let lyrics: LyricCandidate? = {
+            guard requested, !Task.isCancelled else { return nil }
+            let found = await LyricsLookup.automatic(original, activeSources: sources, fetch: fetch)
+            if let text = found?.text, !Task.isCancelled { await onLyrics?(text) }
+            return found
+        }()
         let deadline = ContinuousClock.now.advanced(by: .seconds(14))
         func load(_ url: URL?, limit: Int = 2_000_000) async -> Data? {
             guard let url, !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
@@ -56,11 +76,7 @@ enum MetadataRepair {
         }
 
         var cover = MetadataHTTP.trustedURL(track.online?.cover)
-        var instrumental = false
-        if let song = track.online {
-            if needsLyrics && result.lyrics == nil, let link = MetadataHTTP.trustedURL(song.lyric) {
-                if let data = await load(link) { result.lyrics = validLyrics(String(data: data, encoding: .utf8)) }
-            }
+        if let song = track.online, sources.contains(song.source) {
             if song.source == "wy", song.songID.allSatisfy(\.isNumber), !song.songID.isEmpty {
                 if missingArtist(result.track) || blank(result.track.album) || (needsCover && cover == nil) {
                     let url = query("https://music.163.com/api/song/detail/",
@@ -74,15 +90,7 @@ enum MetadataRepair {
                         cover = cover ?? MetadataHTTP.trustedURL(text(release?["picUrl"]))
                     }
                 }
-                if needsLyrics && result.lyrics == nil {
-                    let url = query("https://music.163.com/api/song/lyric",
-                                    ["id": song.songID, "lv": "-1", "kv": "-1", "tv": "-1"])
-                    let response = json(await load(url))
-                    instrumental = (response["nolyric"] as? Bool) == true
-                    result.lyrics = validLyrics((response["lrc"] as? Object)?["lyric"] as? String)
-                }
-            } else if song.source == "kw" && ((needsLyrics && result.lyrics == nil) ||
-                                              (needsCover && cover == nil) || missingArtist(track) || blank(track.album)) {
+            } else if song.source == "kw" && ((needsCover && cover == nil) || missingArtist(track) || blank(track.album)) {
                 let url = query("https://m.kuwo.cn/newh5/singles/songinfoandlrc",
                                 ["musicId": song.songID, "httpsStatus": "1"])
                 let response = json(await load(url))
@@ -90,15 +98,7 @@ enum MetadataRepair {
                     let info = body["songinfo"] as? Object
                     fill(&result.track, artist: text(info?["artist"]), album: text(info?["album"]))
                     cover = cover ?? MetadataHTTP.trustedURL(text(info?["pic"]))
-                    if needsLyrics && result.lyrics == nil {
-                        result.lyrics = kuwoLyrics(body["lrclist"] as? [Object] ?? [])
-                    }
                 }
-            } else if song.source == "tx" && needsLyrics && result.lyrics == nil {
-                let url = query("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
-                                ["songmid": song.songID, "format": "json", "nobase64": "1"])
-                let response = json(await load(url))
-                if text(response["code"]) == "0" { result.lyrics = validLyrics(response["lyric"] as? String) }
             }
         }
 
@@ -109,15 +109,15 @@ enum MetadataRepair {
         // External matching uses only title, artist, album and rounded duration.
         // Never include file bytes, a local path, playlist, account, UUID or listening history.
         let title = result.track.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, title.utf8.count <= 512, !Task.isCancelled else { return result }
         let wantsTags = missingArtist(result.track) || blank(result.track.album) || blank(result.track.genre)
-        if wantsTags || (needsCover && result.artwork == nil) {
+        if !title.isEmpty, title.utf8.count <= 512, !Task.isCancelled,
+           wantsTags || (needsCover && result.artwork == nil) {
             let term = missingArtist(result.track) ? title : title + " " + result.track.artist
             let region = term.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) ? "tw" : "us"
             let url = query("https://itunes.apple.com/search",
                             ["term": term, "country": region, "entity": "song", "limit": "15"])
             let response = json(await load(url))
-            let matches = (response["results"] as? [Object] ?? []).compactMap { Candidate($0, apple: true) }
+            let matches = (response["results"] as? [Object] ?? []).compactMap { Candidate($0) }
             if let match = bestMatch(matches, for: result.track) {
                 fill(&result.track, artist: match.artist, album: match.album, genre: match.genre)
                 if needsCover && result.artwork == nil,
@@ -126,32 +126,9 @@ enum MetadataRepair {
                 }
             }
         }
-        if needsLyrics && result.lyrics == nil && !instrumental && !Task.isCancelled &&
-           result.track.duration > 0 && result.track.duration <= 86_400 {
-            var params = ["track_name": title]
-            if !missingArtist(result.track) { params["artist_name"] = result.track.artist }
-            // Prefer the recording-specific lookup when enough tags are available. Search is
-            // left for incomplete tags or editions whose album names differ between catalogs.
-            if params["artist_name"] != nil && !blank(result.track.album) {
-                var exact = params
-                exact["album_name"] = result.track.album
-                exact["duration"] = String(Int(result.track.duration.rounded()))
-                let row = json(await load(query("https://lrclib.net/api/get", exact)))
-                if let candidate = Candidate(row, apple: false),
-                   let match = bestMatch([candidate], for: result.track) {
-                    result.lyrics = validLyrics(match.lyrics)
-                    if row["instrumental"] as? Bool == true { return result }
-                }
-            }
-            if result.lyrics == nil, let data = await load(query("https://lrclib.net/api/search", params)),
-               let rows = (try? JSONSerialization.jsonObject(with: data)) as? [Object] {
-                let matches = rows.prefix(40).compactMap { Candidate($0, apple: false) }
-                    .filter { validLyrics($0.lyrics) != nil }
-                if let match = bestMatch(matches, for: result.track) {
-                    fill(&result.track, artist: match.artist, album: match.album)
-                    result.lyrics = match.lyrics
-                }
-            }
+        if let match = await lyrics, !Task.isCancelled {
+            fill(&result.track, artist: match.artist, album: match.album)
+            result.lyrics = match.text
         }
         return result
     }
@@ -180,7 +157,7 @@ enum MetadataRepair {
                 fill(&result.track, genre: value)
             } else if needsLyrics && result.lyrics == nil &&
                       ["uslt", "sylt", "©lyr", "lyrics", "syncedlyrics", "unsyncedlyrics"].contains(key) {
-                result.lyrics = validLyrics(try? await item.load(.stringValue))
+                result.lyrics = LyricsLookup.validLyrics(try? await item.load(.stringValue))
             }
         }
     }
@@ -193,19 +170,16 @@ enum MetadataRepair {
         let duration: Double
         let genre: String?
         let artwork: String?
-        let lyrics: String?
-
-        init?(_ row: Object, apple: Bool) {
+        init?(_ row: Object) {
             guard let title = text(row["trackName"]), let artist = text(row["artistName"]),
-                  let duration = row[apple ? "trackTimeMillis" : "duration"] as? NSNumber,
+                  let duration = row["trackTimeMillis"] as? NSNumber,
                   duration.doubleValue > 0 else { return nil }
             self.title = title
             self.artist = artist
-            album = text(row[apple ? "collectionName" : "albumName"])
-            self.duration = duration.doubleValue / (apple ? 1_000 : 1)
+            album = text(row["collectionName"])
+            self.duration = duration.doubleValue / 1_000
             genre = text(row["primaryGenreName"])
             artwork = text(row["artworkUrl100"])
-            lyrics = (row["instrumental"] as? Bool) == true ? nil : row["syncedLyrics"] as? String
         }
     }
 
@@ -268,27 +242,6 @@ enum MetadataRepair {
         return parts.url
     }
 
-    private static func validLyrics(_ value: String?) -> String? {
-        guard let value, value.utf8.count <= 2_000_000 else { return nil }
-        let lines = Lyrics(value).lines
-        guard !lines.isEmpty else { return nil }
-        let markers = ["纯音乐", "暂无歌词", "暂无同步歌词", "instrumental", "no lyrics"]
-        if lines.count <= 2, lines.allSatisfy({ line in
-            markers.contains { line.text.lowercased().hasPrefix($0) }
-        }) { return nil }
-        return value
-    }
-
-    private static func kuwoLyrics(_ rows: [Object]) -> String? {
-        let lines = rows.compactMap { row -> String? in
-            guard let raw = text(row["time"]), let time = Double(raw),
-                  time >= 0, time < 86_400, let line = text(row["lineLyric"]) else { return nil }
-            let millis = Int((time * 1_000).rounded())
-            return String(format: "[%02d:%02d.%03d]", millis / 60_000, millis / 1_000 % 60, millis % 1_000) + line
-        }
-        return validLyrics(lines.joined(separator: "\n"))
-    }
-
     static func thumbnail(_ data: Data?) -> Data? {
         #if canImport(UIKit)
         guard let data, data.count <= 15_000_000,
@@ -306,7 +259,7 @@ enum MetadataRepair {
     }
 }
 
-private final class MetadataHTTP: NSObject, URLSessionTaskDelegate, Sendable {
+final class MetadataHTTP: NSObject, URLSessionTaskDelegate, Sendable {
     private static let gate = RequestGate()
     private static let session: URLSession = {
         let options = URLSessionConfiguration.ephemeral
@@ -335,10 +288,16 @@ private final class MetadataHTTP: NSObject, URLSessionTaskDelegate, Sendable {
     }
 
     static func fetch(_ url: URL, limit: Int) async -> Data? {
-        guard let safe = trustedURL(url.absoluteString), let host = safe.host,
-              await gate.admit(host), !Task.isCancelled else { return nil }
+        guard let safe = trustedURL(url.absoluteString), let host = safe.host, !Task.isCancelled else { return nil }
+        if (host == "music.163.com" && safe.path == "/api/search/get/web") ||
+           (host == "songsearch.kugou.com" && safe.path == "/song_search_v2") {
+            guard let data = try? await CatalogSearch.lyricPage(safe, source: host == "music.163.com" ? "wy" : "kg"),
+                  data.count <= limit else { return nil }
+            return data
+        }
+        guard await gate.admit(host), !Task.isCancelled else { return nil }
         var request = URLRequest(url: safe, timeoutInterval: host == "lrclib.net" ? 8 : 4)
-        request.setValue("BearMusic/0.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("BearMusic/0.3", forHTTPHeaderField: "User-Agent")
         do {
             #if canImport(Darwin)
             let (stream, response) = try await session.bytes(for: request)

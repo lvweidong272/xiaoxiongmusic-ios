@@ -217,23 +217,26 @@ final class StreamPlayer {
             if let player = self.player, player.timeControlStatus == .playing, self.seeking == nil {
                 self.update(player)
             } else {
-                self.recover()
+                self.recover(timedOut: true)
             }
         }
     }
 
-    private func recover() {
+    private func recover(timedOut: Bool = false) {
         guard let observer else {
             discardDecoder()
             return
         }
         let status = player?.currentItem?.errorLog()?.events.last?.errorStatusCode
-        let invalidLink = status.map { [401, 403, 404, 410].contains($0) } ?? false
+        let invalidLink = status.map { [400, 401, 403, 404, 410, 415].contains($0) } ?? false
+        let invalidMedia = (player?.currentItem?.error as? AVError).map {
+            [.fileFormatNotRecognized, .fileFailedToParse, .decoderNotFound].contains($0.code)
+        } ?? false
         // A failed AVPlayerItem can already report an invalid or reset
         // playback head. Preserve the last clock sample in that case.
         if let player, player.currentTime().seconds > 0 { _ = position() }
         discardDecoder()
-        guard !invalidLink, let delay = policy.retryDelay() else {
+        guard !timedOut, !invalidMedia, !invalidLink, let delay = policy.retryDelay() else {
             self.observer = nil
             observer(.failed)
             return

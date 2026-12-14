@@ -2,30 +2,27 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct LibraryView: View {
-    let page: LibraryPage
+    let section: LibrarySection
     @ObservedObject var player: PlayerEngine
-    @Environment(\.dismiss) private var dismiss
-    @State private var path: [LibrarySection] = []
 
-    var body: some View {
-        NavigationStack(path: $path) {
-            screen(page == .library ? .home : .queue)
-                .navigationDestination(for: LibrarySection.self) { section in
-                    screen(section)
-                }
-        }
-        .preferredColorScheme(.dark)
-        .tint(.polarMint)
+    init(page: LibraryPage, player: PlayerEngine) {
+        self.init(section: page == .library ? .home : .queue, player: player)
     }
 
-    private func screen(_ section: LibrarySection) -> some View {
-        LibraryScreen(section: section, currentID: player.current?.id, playing: player.isPlaying, close: dismiss,
-                      open: { path.append($0) })
+    init(section: LibrarySection, player: PlayerEngine) {
+        self.section = section
+        self.player = player
+    }
+
+    var body: some View {
+        LibraryScreen(section: section, currentID: player.current?.id, playing: player.isPlaying)
+            .preferredColorScheme(.dark)
+            .tint(.polarMint)
     }
 }
 
-private enum LibrarySection: Hashable {
-    case home, queue, all, favorites, history, picks, disliked, downloaded, playlist(UUID)
+enum LibrarySection: Hashable {
+    case home, queue, all, favorites, history, picks, disliked, cached, playlist(UUID)
 
     var title: String {
         switch self {
@@ -34,7 +31,7 @@ private enum LibrarySection: Hashable {
         case .all: return "全部歌曲"
         case .favorites: return "我喜欢"
         case .history: return "最近听过"
-        case .downloaded: return "已缓存"
+        case .cached: return "临时缓存"
         case .picks: return "为你推荐"
         case .disliked: return "不再推荐"
         case .playlist: return "歌单"
@@ -43,7 +40,7 @@ private enum LibrarySection: Hashable {
 
     func content(_ library: MusicLibrary, cachedIDs: Set<UUID>) -> (songs: [Track], reasons: [UUID: String]) {
         switch self {
-        case .downloaded: return (library.tracks.reversed().filter { cachedIDs.contains($0.id) }, [:])
+        case .cached: return (library.tracks.reversed().filter { cachedIDs.contains($0.id) }, [:])
         case .home, .all: return (Array(library.collection.reversed()), [:])
         case .queue:
             let tracks = Dictionary(uniqueKeysWithValues: library.tracks.map { ($0.id, $0) })
@@ -77,20 +74,17 @@ private struct LibraryScreen: View {
     let section: LibrarySection
     let currentID: UUID?
     let playing: Bool
-    let close: DismissAction
-    let open: (LibrarySection) -> Void
     @EnvironmentObject private var store: MusicStore
+    @EnvironmentObject private var downloads: DownloadStore
     @Environment(\.dismiss) private var back
     @State private var search = ""
     @State private var removing: Track?
     @State private var deleting: UserPlaylist?
-    @State private var editor: Track?
-    @State private var adding: UserPlaylist?
+    @State private var adding: UUID?
     @State private var pickingFiles = false
-    @State private var lyricsTarget: Track?
     @State private var creating = false
-    @State private var playlistName = ""
     @State private var firstSong: Track?
+    @State private var visible = false
 
     private var playlist: UserPlaylist? {
         guard case .playlist(let id) = section else { return nil }
@@ -125,26 +119,24 @@ private struct LibraryScreen: View {
                         prompt: "歌曲、歌手、专辑或曲风")
             .toolbar { controls(proxy) }
             .onAppear {
+                visible = true
                 if section == .queue, let currentID { proxy.scrollTo(currentID, anchor: .center) }
             }
+            .onDisappear { visible = false }
         }
-        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.data],
-                      allowsMultipleSelection: lyricsTarget == nil) { result in
-            let target = lyricsTarget
+        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.audio, .data],
+                      allowsMultipleSelection: true) { result in
             switch result {
-            case .success(let urls): Task { await store.importFiles(urls, lyricsFor: target) }
-            case .failure(let error): store.message = error.localizedDescription
+            case .success(let urls): Task { await store.importFiles(urls) }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { store.message = "无法打开所选音乐文件。" }
             }
         }
-        .sheet(item: $editor) { LibraryTagEditor(track: $0) }
-        .sheet(item: $adding) { LibraryPlaylistPicker(playlistID: $0.id) }
-        .alert("新建歌单", isPresented: $creating) {
-            TextField("歌单名称", text: $playlistName)
-            Button("取消", role: .cancel) {}
-            Button("创建", action: createPlaylist).disabled(!validName)
-        } message: {
-            if let firstSong { Text("创建后将加入《\(firstSong.title)》。") }
-            else { Text("请使用未重复的歌单名称。") }
+        .navigationDestination(item: $adding) { id in
+            LibraryPlaylistPicker(playlistID: id)
+        }
+        .navigationDestination(isPresented: $creating) {
+            LibraryPlaylistCreator(firstSong: firstSong)
         }
         .confirmationDialog("从曲库移除歌曲？", isPresented: presented($removing),
                             titleVisibility: .visible, presenting: removing) { track in
@@ -165,15 +157,14 @@ private struct LibraryScreen: View {
         } message: { _ in
             Text("歌单里的歌曲会保留在曲库中。")
         }
-        .task { await store.refreshCache() }
-        .libraryMessage(store, active: adding == nil && editor == nil)
+        .task {
+            if section == .home || section == .cached { await store.refreshCache() }
+        }
+        .libraryMessage(store, active: visible && adding == nil && !creating)
     }
 
     @ToolbarContentBuilder
     private func controls(_ proxy: ScrollViewProxy) -> some ToolbarContent {
-        if section == .home || section == .queue {
-            ToolbarItem(placement: .cancellationAction) { Button("完成") { close() } }
-        }
         ToolbarItem(placement: .primaryAction) {
             if store.isImporting {
                 ProgressView().accessibilityLabel("正在导入")
@@ -194,13 +185,15 @@ private struct LibraryScreen: View {
                 }
             } else if let playlist {
                 Menu {
-                    Button { adding = playlist } label: { Label("添加歌曲", systemImage: "plus") }
+                    Button { adding = playlist.id } label: { Label("添加歌曲", systemImage: "plus") }
                     Button(role: .destructive) { deleting = playlist } label: {
                         Label("删除歌单", systemImage: "trash")
                     }
                 } label: { Label("管理歌单", systemImage: "ellipsis.circle") }
             } else {
-                Button { chooseFiles() } label: { Label("导入音乐和同名歌词", systemImage: "square.and.arrow.down") }
+                Button { store.path.append(.search(search)) } label: {
+                    Label("在线找歌", systemImage: "magnifyingglass")
+                }
             }
         }
     }
@@ -208,24 +201,28 @@ private struct LibraryScreen: View {
     @ViewBuilder private var dashboard: some View {
         let library = store.library
         VStack(spacing: 16) {
-            ListeningCard(library: library, importing: store.isImporting, importMusic: { chooseFiles() }) {
+            ListeningCard(library: library, findMusic: { store.path.append(.search("")) }) {
                 store.startRadio(.personal)
-                close()
+                store.path.removeAll()
             }
             HStack(spacing: 10) {
-                shortcut(.favorites, icon: "heart.fill", accent: .berry,
+                shortcut(.section(.favorites), title: "我喜欢", icon: "heart.fill", accent: .berry,
                          count: library.stats.values.filter(\.isFavorite).count)
-                shortcut(.history, icon: "clock.arrow.circlepath", accent: .auroraLilac,
+                shortcut(.downloads, title: "已下载", icon: "arrow.down.circle.fill", accent: .polarMint,
+                         count: downloads.trackIDs.count)
+            }
+            HStack(spacing: 10) {
+                shortcut(.section(.history), title: "最近听过", icon: "clock.arrow.circlepath", accent: .auroraLilac,
                          count: library.stats.values.filter { $0.lastPlayedAt != nil }.count)
+                shortcut(.section(.all), title: "全部歌曲", icon: "music.note.list", accent: .cyan,
+                         count: library.collection.count)
             }
             HStack(spacing: 0) {
-                link(.all, icon: "music.note.list", count: library.collection.count)
-                Divider().frame(height: 20).padding(.horizontal, 14)
                 link(.picks, icon: "sparkles", count: nil)
-            }
-            link(.downloaded, icon: "arrow.down.circle", count: store.cachedIDs.count)
-            if library.stats.values.contains(where: \.isDisliked) {
-                link(.disliked, icon: "hand.thumbsdown", count: library.stats.values.filter(\.isDisliked).count)
+                if library.stats.values.contains(where: \.isDisliked) {
+                    Divider().frame(height: 20).padding(.horizontal, 14)
+                    link(.disliked, icon: "hand.thumbsdown", count: library.stats.values.filter(\.isDisliked).count)
+                }
             }
         }
         .padding(.vertical, 8)
@@ -256,11 +253,11 @@ private struct LibraryScreen: View {
             .libraryRow()
         } else {
             ForEach(library.playlists) { list in
-                NavigationLink(value: LibrarySection.playlist(list.id)) {
+                NavigationLink(value: AppRoute.section(.playlist(list.id))) {
                     playlistLabel(list)
                 }
                 .contextMenu {
-                    Button { adding = list } label: { Label("添加歌曲", systemImage: "plus") }
+                    Button { adding = list.id } label: { Label("添加歌曲", systemImage: "plus") }
                     Button(role: .destructive) { deleting = list } label: { Label("删除歌单", systemImage: "trash") }
                 }
                 .swipeActions(allowsFullSwipe: false) {
@@ -269,7 +266,14 @@ private struct LibraryScreen: View {
                 .libraryRow()
             }
         }
-        Button { chooseFiles() } label: {
+        VStack(alignment: .leading, spacing: 0) {
+            link(.cached, icon: "externaldrive", count: store.cachedIDs.count)
+            Text("播放时暂存的歌曲可能被系统清理。长期保留请使用下载。")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 6)
+        .libraryRow()
+        Button { pickingFiles = true } label: {
             Label("导入本地音乐和同名 LRC 歌词", systemImage: "folder.badge.plus")
                 .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 52)
         }
@@ -278,8 +282,8 @@ private struct LibraryScreen: View {
         .libraryRow()
     }
 
-    private func shortcut(_ target: LibrarySection, icon: String, accent: Color, count: Int) -> some View {
-        Button { open(target) } label: {
+    private func shortcut(_ target: AppRoute, title: String, icon: String, accent: Color, count: Int) -> some View {
+        Button { store.path.append(target) } label: {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Image(systemName: icon).font(.title2.bold()).foregroundStyle(accent)
@@ -287,7 +291,7 @@ private struct LibraryScreen: View {
                     Image(systemName: "arrow.up.right").font(.caption.bold()).foregroundStyle(.secondary)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(target.title).font(.headline).lineLimit(1).minimumScaleFactor(0.8)
+                    Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.8)
                     Spacer(minLength: 0)
                     Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -303,7 +307,7 @@ private struct LibraryScreen: View {
     }
 
     private func link(_ target: LibrarySection, icon: String, count: Int?) -> some View {
-        Button { open(target) } label: {
+        Button { store.path.append(.section(target)) } label: {
             HStack(spacing: 8) {
                 Image(systemName: icon).foregroundStyle(Color.polarMint).frame(width: 20)
                 Text(target.title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
@@ -341,6 +345,18 @@ private struct LibraryScreen: View {
     @ViewBuilder private var collection: some View {
         let contents = section.content(store.library, cachedIDs: store.cachedIDs)
         let songs = contents.songs.matching(search)
+        if section == .cached {
+            HStack(spacing: 12) {
+                Text("临时缓存会自动清理。要离线保留，请下载歌曲。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("已下载") { store.path.append(.downloads) }
+                    .font(.subheadline.weight(.medium)).fixedSize()
+                    .buttonStyle(.borderless)
+            }
+            .padding(.vertical, 8)
+            .libraryRow()
+        }
         HStack {
             if section == .queue {
                 Label(store.library.queue.mode.label, systemImage: store.library.queue.mode.symbol)
@@ -358,7 +374,7 @@ private struct LibraryScreen: View {
             Spacer()
             Text("\(songs.count) 首").foregroundStyle(.secondary).font(.caption.monospacedDigit())
             if let playlist, !contents.songs.isEmpty {
-                Button { adding = playlist } label: {
+                Button { adding = playlist.id } label: {
                     Label("添加歌曲", systemImage: "plus.circle").labelStyle(.iconOnly)
                         .font(.title3).frame(width: 44, height: 44)
                 }
@@ -449,9 +465,13 @@ private struct LibraryScreen: View {
                 Label("移出当前歌单", systemImage: "minus.circle")
             }
         }
-        Button { editor = track } label: { Label("编辑歌曲信息", systemImage: "pencil") }
-        Button { chooseFiles(for: track) } label: { Label("为这首歌导入 LRC", systemImage: "text.bubble") }
-            .disabled(store.isImporting)
+        DownloadButton(track: track)
+        Button { store.path.append(.songInfo(track.id)) } label: {
+            Label("编辑资料", systemImage: "pencil")
+        }
+        Button { store.path.append(.lyrics(track.id)) } label: {
+            Label("在线找歌词", systemImage: "text.bubble")
+        }
         Button { store.toggleDislike(track) } label: {
             Label(disliked ? "恢复推荐" : "不再推荐", systemImage: disliked ? "arrow.uturn.backward" : "hand.thumbsdown")
         }
@@ -466,27 +486,34 @@ private struct LibraryScreen: View {
 
     @ViewBuilder private var emptyCollection: some View {
         if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            ContentUnavailableView.search(text: search)
+            ContentUnavailableView {
+                Label("曲库暂无匹配歌曲", systemImage: "magnifyingglass")
+            } actions: {
+                Button("在线搜索「\(search)」") { store.path.append(.search(search)) }
+                    .lineLimit(1).buttonStyle(.bordered)
+            }
         } else if let playlist, !store.library.tracks.isEmpty {
             ContentUnavailableView {
                 Label("歌单还没有歌曲", systemImage: "music.note.list")
             } actions: {
-                Button("从曲库添加") { adding = playlist }.buttonStyle(.bordered)
+                Button("从曲库添加") { adding = playlist.id }.buttonStyle(.bordered)
             }
         } else if store.library.tracks.isEmpty {
             ContentUnavailableView {
                 Label("从第一首歌开始", systemImage: "music.note")
             } description: {
-                Text("可以同时选择音频和同名 LRC 歌词。")
+                Text("搜索喜欢的歌手，或到私人电台发现新歌。")
             } actions: {
-                Button("导入音乐") { chooseFiles() }.buttonStyle(.bordered).disabled(store.isImporting)
+                Button("在线找歌") { store.path.append(.search("")) }
+                    .buttonStyle(.borderedProminent).foregroundStyle(Color.midnight)
+                Button("发现音乐") { store.path.append(.radio) }.buttonStyle(.bordered)
             }
         } else {
             switch section {
             case .history: ContentUnavailableView("播放过的歌会出现在这里", systemImage: "clock")
-            case .downloaded:
-                ContentUnavailableView("还没有缓存的歌曲", systemImage: "arrow.down.circle",
-                                       description: Text("在非计费网络正常收听时自动缓存。iOS 可能在空间不足时清理缓存。"))
+            case .cached:
+                ContentUnavailableView("还没有临时缓存", systemImage: "externaldrive",
+                                       description: Text("可在音源与播放设置中调整缓存上限。"))
             case .favorites: ContentUnavailableView("轻点爱心收藏喜欢的歌", systemImage: "heart")
             case .disliked: ContentUnavailableView("没有设为不再推荐的歌曲", systemImage: "hand.thumbsdown")
             default: ContentUnavailableView("还没有歌曲", systemImage: "music.note.list")
@@ -495,19 +522,59 @@ private struct LibraryScreen: View {
     }
 
     private func play(_ track: Track, in songs: [Track]) {
-        store.play(track, in: section == .queue ? nil : songs, cachedOnly: section == .downloaded)
-        close()
-    }
-
-    private func chooseFiles(for track: Track? = nil) {
-        lyricsTarget = track
-        pickingFiles = true
+        store.play(track, in: section == .queue ? nil : songs, cachedOnly: section == .cached)
+        store.path.removeAll()
     }
 
     private func beginPlaylist(with track: Track? = nil) {
         firstSong = track
-        playlistName = ""
         creating = true
+    }
+
+    private func presented<Value>(_ item: Binding<Value?>) -> Binding<Bool> {
+        Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+    }
+}
+
+private struct LibraryPlaylistCreator: View {
+    let firstSong: Track?
+    @EnvironmentObject private var store: MusicStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var playlistName = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Label("歌单名称", systemImage: "music.note.list")
+                    .font(.headline).foregroundStyle(Color.polarMint)
+                TextField("给歌单起个名字", text: $playlistName)
+                    .focused($editing)
+                    .submitLabel(.done)
+                    .onSubmit(createPlaylist)
+                    .padding(16)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 15))
+                if !cleanName.isEmpty && !validName {
+                    Text("已有同名歌单，请换个名字。").font(.footnote).foregroundStyle(Color.berry)
+                }
+                if let firstSong {
+                    Text("创建后加入").font(.subheadline).foregroundStyle(.secondary)
+                    SongSummary(track: firstSong)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color.midnight.ignoresSafeArea())
+        .navigationTitle("新建歌单")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("创建", action: createPlaylist).disabled(!validName)
+            }
+        }
+        .onAppear { editing = true }
+        .libraryMessage(store)
     }
 
     private var cleanName: String { playlistName.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -522,20 +589,17 @@ private struct LibraryScreen: View {
         guard validName else { return }
         let name = cleanName
         store.createPlaylist(name)
-        if let firstSong, let list = store.library.playlists.first(where: { $0.name == name }) {
+        guard store.message == nil, let list = store.library.playlists.first(where: { $0.name == name }) else { return }
+        if let firstSong {
             store.add(firstSong, to: list.id)
         }
-    }
-
-    private func presented<Value>(_ item: Binding<Value?>) -> Binding<Bool> {
-        Binding(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+        dismiss()
     }
 }
 
 private struct ListeningCard: View {
     let library: MusicLibrary
-    let importing: Bool
-    let importMusic: () -> Void
+    let findMusic: () -> Void
     let start: () -> Void
     @Environment(\.dynamicTypeSize) private var textSize
 
@@ -558,8 +622,8 @@ private struct ListeningCard: View {
                 Text("常听  \(taste)").font(.subheadline).lineLimit(1)
                     .foregroundStyle(.white.opacity(0.72))
             }
-            Button(action: canPlay ? start : importMusic) {
-                Label(canPlay ? "私人电台" : "导入音乐", systemImage: canPlay ? "play.fill" : "plus")
+            Button(action: canPlay ? start : findMusic) {
+                Label(canPlay ? "私人电台" : "在线找歌", systemImage: canPlay ? "play.fill" : "magnifyingglass")
                     .font(.subheadline.bold())
                     .foregroundStyle(Color.midnight)
                     .padding(.horizontal, 16)
@@ -567,7 +631,6 @@ private struct ListeningCard: View {
                     .background(Color.polarMint, in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(!canPlay && importing)
         }
         .padding(.trailing, textSize.isAccessibilitySize || covers.isEmpty ? 0 : 92)
         .padding(20)
@@ -679,112 +742,51 @@ private struct SongSummary: View {
 private struct LibraryPlaylistPicker: View {
     let playlistID: UUID
     @EnvironmentObject private var store: MusicStore
-    @Environment(\.dismiss) private var dismiss
     @State private var search = ""
 
     var body: some View {
         let list = store.library.playlists.first { $0.id == playlistID }
         let members = Set(list?.trackIDs ?? [])
         let songs = store.library.tracks.matching(search)
-        NavigationStack {
-            List {
-                Text("已选 \(members.count) 首 · 轻点即可加入或移出歌单")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .libraryRow()
-                ForEach(songs) { track in
-                    let selected = members.contains(track.id)
-                    Button {
-                        if selected { store.remove(track, from: playlistID) }
-                        else { store.add(track, to: playlistID) }
-                    } label: {
-                        HStack(spacing: 14) {
-                            SongSummary(track: track)
-                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                .font(.title2)
-                                .foregroundStyle(selected ? Color.polarMint : .white.opacity(0.38))
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
+        List {
+            Text("已选 \(members.count) 首 · 轻点即可加入或移出歌单")
+                .font(.footnote).foregroundStyle(.secondary)
+                .libraryRow()
+            ForEach(songs) { track in
+                let selected = members.contains(track.id)
+                Button {
+                    if selected { store.remove(track, from: playlistID) }
+                    else { store.add(track, to: playlistID) }
+                } label: {
+                    HStack(spacing: 14) {
+                        SongSummary(track: track)
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.title2)
+                            .foregroundStyle(selected ? Color.polarMint : .white.opacity(0.38))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .libraryRow()
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
-                if songs.isEmpty {
-                    if store.library.tracks.isEmpty {
-                        ContentUnavailableView("请先导入音乐", systemImage: "music.note").libraryRow()
-                    } else {
-                        ContentUnavailableView.search(text: search).libraryRow()
-                    }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .libraryRow()
+            }
+            if songs.isEmpty {
+                if store.library.tracks.isEmpty {
+                    ContentUnavailableView("先到搜索或电台收藏歌曲", systemImage: "music.note").libraryRow()
+                } else {
+                    ContentUnavailableView.search(text: search).libraryRow()
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(Color.midnight.ignoresSafeArea())
-            .navigationTitle(list?.name ?? "添加歌曲")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $search, prompt: "搜索曲库")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color.midnight.ignoresSafeArea())
+        .navigationTitle(list?.name ?? "添加歌曲")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, prompt: "搜索曲库")
         .libraryMessage(store)
     }
-}
-
-private struct LibraryTagEditor: View {
-    let track: Track
-    @EnvironmentObject private var store: MusicStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var title: String
-    @State private var artist: String
-    @State private var album: String
-    @State private var genre: String
-
-    init(track: Track) {
-        self.track = track
-        _title = State(initialValue: track.title)
-        _artist = State(initialValue: track.artist)
-        _album = State(initialValue: track.album)
-        _genre = State(initialValue: track.genre ?? "")
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    field("歌名", value: $title)
-                    field("歌手", value: $artist)
-                    field("专辑", value: $album)
-                    field("曲风", value: $genre)
-                } footer: {
-                    Text("只更新曲库里的信息，保留原文件和收听记录。")
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Color.midnight.ignoresSafeArea())
-            .navigationTitle("编辑歌曲信息")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        store.edit(track, title: trimmed(title), artist: trimmed(artist),
-                                   album: trimmed(album), genre: trimmed(genre))
-                        if store.message == nil { dismiss() }
-                    }
-                    .disabled(trimmed(title).isEmpty)
-                }
-            }
-        }
-        .libraryMessage(store)
-    }
-
-    private func field(_ label: String, value: Binding<String>) -> some View {
-        LabeledContent(label) {
-            TextField(label, text: value).multilineTextAlignment(.trailing)
-        }
-    }
-
-    private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
 private extension View {

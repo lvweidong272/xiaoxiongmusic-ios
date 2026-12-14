@@ -58,6 +58,7 @@ struct SourceConfig: Equatable, Codable, Sendable {
     var preload = true
     var cacheMB = 512
     var repair = true
+    var radioTaste: RadioTaste?
     var lastCheck: Date?
     var active: [SourceLine] { lines.filter(\.enabled) }
     var endpointSources: Set<String> { audioEndpoint == nil ? [] : AudioEndpoint.supported }
@@ -119,12 +120,22 @@ struct SourceConfig: Equatable, Codable, Sendable {
 
 enum SongMatch {
     static func sameRecording(_ a: Track, _ b: Track) -> Bool {
-        func compact(_ s: String) -> String {
-            s.lowercased().filter { $0.isLetter || $0.isNumber }
-        }
-        guard !compact(a.title).isEmpty, compact(a.title) == compact(b.title),
-              !["", "未知歌手", "unknown", "unknownartist"].contains(compact(a.artist)),
-              compact(a.artist) == compact(b.artist), a.duration > 0, b.duration > 0 else { return false }
-        return abs(a.duration - b.duration) <= min(4, a.duration * 0.035)
+        guard a.duration > 0, b.duration > 0,
+              abs(a.duration - b.duration) <= min(4, min(a.duration, b.duration) * 0.035) else { return false }
+        let title = compact(a.title)
+        guard !title.isEmpty, title == compact(b.title) else { return false }
+        let performers = artists(a.artist)
+        guard !performers.isEmpty, performers.isDisjoint(with: ["未知歌手", "unknown", "unknownartist"]) else { return false }
+        return performers == artists(b.artist)
+    }
+
+    private static func compact(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "zh_CN"))
+            .filter { $0.isLetter || $0.isNumber }
+    }
+
+    private static func artists(_ s: String) -> Set<String> {
+        let parts = s.components(separatedBy: CharacterSet(charactersIn: "/、,，＆&;；"))
+        return Set(parts.map(compact).filter { !$0.isEmpty })
     }
 }

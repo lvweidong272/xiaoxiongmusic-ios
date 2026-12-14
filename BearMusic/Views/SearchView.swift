@@ -3,24 +3,26 @@ import SwiftUI
 @MainActor
 struct SearchView: View {
     @EnvironmentObject private var store: MusicStore
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var editing: Bool
     @State private var input: String
     @State private var scope = SearchScope.all
     @State private var action = SearchAction.typing
     @State private var pages = [String: SearchPage]()
-    @State private var matches = [Track]()
-    @State private var matchedTerm = ""
     @State private var loading = Set<String>()
     @State private var lxSources = Set<String>()
     private var supported: Set<String> { lxSources.union(["wy"]).union(store.settings.endpointSources) }
-    @State private var showingSettings = false
+    @State private var restricted = Set<String>()
     @State private var checked = Set<String>()
     @State private var playable: [String: String] = [:]
     @State private var filtering = false
     @State private var checking: Task<Void, Never>?
+    @State private var appeared = false
+
+    private let initialTerm: String
 
     init(initial: String = "") {
+        initialTerm = initial
         _input = State(initialValue: initial)
     }
 
@@ -55,16 +57,16 @@ struct SearchView: View {
 
     var body: some View {
         let search = request
-        let local = LibrarySearch(term: scope == .local || scope == .all ? term : "",
-                                  tracks: store.library.tracks)
-        NavigationStack {
+        Group {
             VStack(spacing: 0) {
                 searchField.padding(.horizontal, 18)
-                sourcePicker
+                if !term.isEmpty || scope != .all { sourcePicker }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if term.isEmpty {
                             welcome
+                        } else if action == .typing {
+                            suggestions
                         } else {
                             results
                         }
@@ -88,9 +90,6 @@ struct SearchView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { close() }.foregroundStyle(.white.opacity(0.85))
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: settings) {
                         Image(systemName: "slider.horizontal.3").foregroundStyle(Color.polarMint)
@@ -101,16 +100,20 @@ struct SearchView: View {
         .preferredColorScheme(.dark)
         .tint(.polarMint)
         .onAppear {
+            guard !appeared else { return }
+            appeared = true
             #if DEBUG && targetEnvironment(simulator)
-            // Avoid covering the search shortcuts with the simulator's
-            // first-run system keyboard tutorial in release screenshots.
+            // Avoid the simulator's first-run keyboard tutorial in previews.
             if ProcessInfo.processInfo.arguments.contains("-preview") { return }
             #endif
             if term.isEmpty { editing = true }
+            // Artist and alternate-version shortcuts already have a query.
+            // Record it only if the listener commits it or selects a result.
+            else if action == .typing && input == initialTerm { action = .submit(UUID()) }
         }
-        .onDisappear { resetChecks() }
+        .onDisappear { checking?.cancel(); checking = nil }
         .onReceive(store.lx.$sources) { sources in
-            lxSources = Set(sources.keys)
+            if lxSources != Set(sources.keys) { resetChecks(); lxSources = Set(sources.keys) }
         }
         .onChange(of: search.enabled) { _, enabled in
             resetChecks()
@@ -131,17 +134,9 @@ struct SearchView: View {
             pages["wy"] = page
         }
         .onChange(of: store.settings.quality) { _, _ in resetChecks() }
-        .task(id: local) {
-            let found = await local.find()
-            guard !Task.isCancelled else { return }
-            matches = found
-            matchedTerm = local.term
-        }
-        .sheet(isPresented: $showingSettings) {
-            SourceSettingsView().environmentObject(store)
-        }
+        .onChange(of: store.settings.audioEndpoint) { _, _ in resetChecks() }
         .alert("小熊音乐", isPresented: Binding(
-            get: { !showingSettings && store.message != nil },
+            get: { store.path.last == .search(initialTerm) && store.message != nil },
             set: { if !$0 { store.message = nil } }
         )) {
             Button("好") { store.message = nil }
@@ -179,7 +174,7 @@ struct SearchView: View {
                 .stroke(editing ? Color.polarMint.opacity(0.55) : .white.opacity(0.1), lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .animation(.easeOut(duration: 0.18), value: editing)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editing)
     }
 
     private var sourcePicker: some View {
@@ -187,7 +182,6 @@ struct SearchView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     chip(.all, title: "全部")
-                    chip(.local, title: "本地")
                     ForEach(lines) { line in
                         chip(.line(line.id), title: line.name)
                     }
@@ -196,7 +190,7 @@ struct SearchView: View {
                 .padding(.vertical, 8)
             }
             .onChange(of: scope) { _, value in
-                withAnimation(.easeOut(duration: 0.2)) { reader.scrollTo(value, anchor: .center) }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { reader.scrollTo(value, anchor: .center) }
             }
         }
     }
@@ -224,49 +218,19 @@ struct SearchView: View {
     }
 
     private var welcome: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 16) {
-                ZStack {
-                    Circle().fill(Color.auroraLilac.opacity(0.12))
-                    Circle().stroke(Color.auroraLilac.opacity(0.3)).padding(6)
-                    Image(systemName: "waveform")
-                        .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(LinearGradient(colors: [.polarMint, .auroraLilac],
-                                                        startPoint: .leading, endPoint: .trailing))
-                }.frame(width: 68, height: 68).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("今天想听什么？").font(.title3.bold())
-                    Text(scope == .local ? "只搜索设备上导入的音乐" : "输入歌名或歌手，试试不同版本")
-                        .font(.subheadline).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 25) {
+            RecentSearches { keyword in
+                enter(keyword)
+                submit()
+            }
+            if lines.isEmpty {
+                Button(action: settings) {
+                    Label("选择要搜索的音源", systemImage: "slider.horizontal.3").frame(minHeight: 44)
                 }
-            }.padding(.vertical, 10)
-            if scope != .local { sourceHint }
-            if scope != .local && !lines.isEmpty {
+            } else if store.searchHistory.terms.isEmpty {
                 quickSearch
             }
-            let artists = suggestions
-            if !artists.isEmpty {
-                Text("来自你的音乐库").font(.headline)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(artists) { track in
-                            Button {
-                                enter(track.artist)
-                                submit()
-                            } label: {
-                                HStack(spacing: 9) {
-                                    ArtworkView(track: track, thumbnail: true)
-                                        .frame(width: 38, height: 38).clipShape(Circle())
-                                    Text(track.artist).font(.subheadline).lineLimit(1)
-                                }
-                                .padding(5).padding(.trailing, 10)
-                                .background(.white.opacity(0.06), in: Capsule())
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }.padding(.top, 8)
+        }.padding(.top, 4)
     }
 
     private var quickSearch: some View {
@@ -291,54 +255,51 @@ struct SearchView: View {
         }
     }
 
-    private var suggestions: [Track] {
-        var artists = Set<String>()
-        var tracks = [Track]()
-        let library = store.library
-        let collection = library.collection.reversed()
-        var candidates = Array(library.history.prefix(16))
-        candidates.append(contentsOf: collection.filter(library.isFavorite))
-        candidates.append(contentsOf: collection)
-        for track in candidates where (scope != .local || track.online == nil) && !library.isDisliked(track) {
-            let name = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty, name != "未知歌手", artists.insert(name).inserted {
-                tracks.append(track)
-                if tracks.count == 8 { break }
+    private var suggestions: some View {
+        VStack(spacing: 0) {
+            Button(action: submit) {
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass")
+                    Text("搜索「\(term)」").lineLimit(1)
+                    Spacer()
+                    Image(systemName: "arrow.right")
+                }.frame(minHeight: 54).contentShape(Rectangle())
+            }.foregroundStyle(Color.polarMint)
+            let recent = store.searchHistory.terms.filter {
+                $0 != term && $0.localizedStandardContains(term)
             }
-        }
-        return tracks
+            ForEach(recent.prefix(6), id: \.self) { value in
+                Button { enter(value); submit() } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "clock").foregroundStyle(.secondary)
+                        Text(value).lineLimit(1)
+                        Spacer()
+                        Image(systemName: "arrow.up.left").font(.footnote).foregroundStyle(.secondary)
+                    }.frame(minHeight: 50).contentShape(Rectangle())
+                }
+            }
+        }.buttonStyle(.plain)
     }
 
     @ViewBuilder
     private var results: some View {
-        let files = matchedTerm == term && (scope == .all || scope == .local) ? matches : []
         let songs = online
-        if !files.isEmpty {
-            HStack {
-                Text("本地音乐").font(.headline)
-                Spacer()
-                if scope == .all && files.count > 3 {
-                    Button("查看全部 \(files.count) 首") { select(.local) }
-                        .font(.subheadline).foregroundStyle(Color.polarMint)
-                }
-            }.frame(minHeight: 42)
-            let visible = scope == .all ? Array(files.prefix(3)) : files
-            ForEach(visible) { track in row(track, in: files) }
-        }
-        if scope == .local {
-            if files.isEmpty && matchedTerm == term {
-                empty("本地没有匹配的音乐", hint: "试试其他歌名、专辑或歌手。")
+        if lines.isEmpty {
+            Button(action: settings) {
+                Label("音源已关闭，前往选择线路", systemImage: "slider.horizontal.3")
+                    .frame(minHeight: 56)
             }
         } else if term.utf8.count > 512 {
             empty("搜索词太长", hint: "缩短关键词后再试。")
         } else {
             if !lines.isEmpty { searchStatus(count: songs.count) }
-            sourceHint
             if !songs.isEmpty, lines.contains(where: { supported.contains($0.id) }) {
                 verificationBar(songs)
             }
-            let visible = filtering ? songs.filter { playable[$0.online?.key ?? ""] != nil } : songs
-            ForEach(visible) { track in row(track, in: visible) }
+            let ready = songs.filter { playable[$0.online?.key ?? ""] != nil }
+            let other = songs.filter { playable[$0.online?.key ?? ""] == nil }
+            let visible = filtering ? ready : (checking == nil ? ready + other : songs)
+            ForEach(visible) { track in row(track, in: visible, matches: songs) }
             if !songs.isEmpty && (!loading.isEmpty || action.stopped) {
                 HStack(spacing: 10) {
                     if action.stopped {
@@ -377,7 +338,7 @@ struct SearchView: View {
                 }
             }.font(.subheadline.weight(.medium)).frame(minHeight: 44)
             if !checked.isEmpty {
-                Text("已检查 \(checked.count) 个版本，\(playable.count) 个返回音频。可用性会随时间变化。")
+                Text("已检查 \(checked.count) 个版本 · \(playable.count) 个已验证可播")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -387,23 +348,30 @@ struct SearchView: View {
     private func resetChecks() {
         checking?.cancel()
         checking = nil
+        restricted.removeAll()
         checked.removeAll()
         playable.removeAll()
         filtering = false
     }
 
-    private func verify(_ songs: [Track]) {
-        editing = false
+    private func verify(_ songs: [Track], automatic: Bool = false) {
+        if !automatic { editing = false }
         let limited = store.connection.constrained || store.connection.mobile
-        var next = PlaybackCheckBatch.next(in: songs, direct: supported, checked: checked, limited: limited)
-        if next.isEmpty {
-            resetChecks()
-            next = PlaybackCheckBatch.next(in: songs, direct: supported, checked: [], limited: limited)
-        }
-        // Explicit action only. Check a small batch, at most two requests in parallel,
-        // and reuse a validated address when the listener taps the result.
-        let batch = next
+        if checked.count >= songs.count { resetChecks() }
+        let preferences = store.settings
         checking = Task { @MainActor in
+            var info: [String: CloudAudio] = [:]
+            if !store.connection.offline, preferences.active.contains(where: { $0.id == "wy" }) {
+                let ids = songs.compactMap { $0.online?.source == "wy" ? $0.online?.songID : nil }
+                let low = preferences.quality == .standard || (preferences.quality == .auto && store.connection.constrained)
+                info = await CloudAudioLookup.shared.batch(ids, standard: low)
+                guard !Task.isCancelled else { return }
+                if !lxSources.contains("wy") && !preferences.endpointSources.contains("wy") {
+                    for (id, status) in info where status == .restricted { restricted.insert("wy:" + id) }
+                }
+            }
+            let batch = PlaybackCheckBatch.suggested(in: songs, offers: info, direct: supported,
+                                                      checked: checked, limited: limited)
             for start in stride(from: 0, to: batch.count, by: 2) {
                 if Task.isCancelled { return }
                 let first = batch[start]
@@ -417,14 +385,16 @@ struct SearchView: View {
             }
             if !Task.isCancelled {
                 checking = nil
-                if !playable.isEmpty { filtering = true }
+                if !automatic && !playable.isEmpty { filtering = true }
             }
         }
     }
 
     private func check(_ track: Track?, pool: [Track]) async -> ResolvedAudio? {
         guard let track else { return nil }
-        return await PlaybackResolver.check(store.saved(track) ?? track, pool: pool, config: store.settings,
+        let item = store.saved(track) ?? track
+        if let audio = store.downloads.audio(for: item) { return audio }
+        return await PlaybackResolver.check(item, pool: pool, config: store.settings,
                                             lx: store.lx, constrained: store.connection.constrained,
                                             offline: store.connection.offline)
     }
@@ -443,6 +413,9 @@ struct SearchView: View {
             Text("在线音乐").font(.headline)
             if count > 0 {
                 Text("\(count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if let blocked = lines.first(where: { request.targets.contains($0.id) && pages[$0.id]?.limited == true }) {
+                Text(blocked.name + "搜索限流").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if !loading.isEmpty {
@@ -464,45 +437,13 @@ struct SearchView: View {
         .padding(.top, 6)
     }
 
-    private var sourceHint: some View {
-        let ids = request.targets
-        let canPlay = ids.filter { supported.contains($0) }
-        let text: String
-        if lines.isEmpty {
-            text = "尚未启用在线音源，点这里选择线路。"
-        } else if canPlay.isEmpty && lines.contains(where: { supported.contains($0.id) }) {
-            text = "当前线路仅提供搜索。播放时会尝试匹配其他线路的同一录音。"
-        } else if canPlay.isEmpty {
-            text = "已选线路仅提供搜索。请启用小云源，或在音源设置中添加可播放的线路。"
-        } else if canPlay.count < ids.count {
-            text = "点「查找可播」可检查音频。跨线路播放时，会核对歌名、歌手和时长。"
-        } else {
-            text = "搜索结果来自已启用的线路，能否播放取决于音源。"
-        }
-        return Button(action: settings) {
-            HStack(spacing: 9) {
-                Image(systemName: "info.circle").foregroundStyle(Color.auroraLilac)
-                Text(text).font(.footnote).multilineTextAlignment(.leading)
-                    .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 2)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .frame(minHeight: 44)
-            .background(Color.auroraLilac.opacity(0.075), in: RoundedRectangle(cornerRadius: 14))
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("打开音源设置")
-        .padding(.bottom, 9)
-    }
-
     @ViewBuilder
     private func footer(hasResults: Bool) -> some View {
         let failed = lines.filter { request.targets.contains($0.id) && pages[$0.id]?.failed == true }
         if !failed.isEmpty {
             HStack(spacing: 12) {
-                Text(failed.map(\.name).joined(separator: "、") + " 暂未返回结果")
+                Text(failed.map(\.name).joined(separator: "、") +
+                     (failed.contains(where: { pages[$0.id]?.limited == true }) ? " 搜索过于频繁，请稍后再试" : " 暂未返回结果"))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("重试") { submit() }.fixedSize()
@@ -539,14 +480,14 @@ struct SearchView: View {
         }.frame(maxWidth: .infinity).padding(.vertical, 36)
     }
 
-    private func row(_ track: Track, in collection: [Track]) -> some View {
+    private func row(_ track: Track, in collection: [Track], matches: [Track]) -> some View {
         let saved = track.online == nil ? track : store.saved(track)
         let favorite = saved.map { store.library.isFavorite($0) } ?? false
         let source = track.online?.source
         return HStack(spacing: 5) {
             Button {
-                if source == nil { store.play(track, in: collection) }
-                else { store.playOnline(track, in: collection, verifiedKeys: Set(playable.keys)) }
+                store.changeHistory { $0.record(term) }
+                store.playOnline(track, in: collection, verifiedKeys: Set(playable.keys), matches: matches)
                 close()
             } label: {
                 HStack(spacing: 12) {
@@ -563,8 +504,10 @@ struct SearchView: View {
                                     .foregroundStyle(Color.auroraLilac)
                                 if let key = track.online?.key, let quality = playable[key] {
                                     Text("已验证 · " + quality).foregroundStyle(Color.polarMint).lineLimit(1)
+                                } else if let key = track.online?.key, restricted.contains(key) {
+                                    Text("此线路受限").foregroundStyle(.secondary)
                                 } else if let key = track.online?.key, checked.contains(key) {
-                                    Text("未取得音频").foregroundStyle(.secondary)
+                                    Text("暂未匹配到可播版本").foregroundStyle(.secondary).lineLimit(1)
                                 } else if !supported.contains(source) {
                                     Text(lines.contains { supported.contains($0.id) } ? "可匹配其他线路" : "仅搜索")
                                         .foregroundStyle(.secondary).lineLimit(1)
@@ -582,6 +525,7 @@ struct SearchView: View {
             }
             .buttonStyle(.plain)
             .accessibilityHint("播放这首歌")
+            DownloadButton(track: track, matches: matches)
             Button {
                 store.toggleFavorite(track)
             } label: {
@@ -606,7 +550,9 @@ struct SearchView: View {
     }
 
     private func submit() {
+        guard !term.isEmpty else { return }
         editing = false
+        store.changeHistory { $0.record(term) }
         if case .stop(let number?) = action {
             action = .next(number, UUID())
         } else {
@@ -619,26 +565,28 @@ struct SearchView: View {
         resetChecks()
         scope = value
         loading.removeAll()
-        action = .submit(UUID())
+        // Changing the filter while composing a term is not a submission.
+        if !term.isEmpty && action != .typing { action = .submit(UUID()) }
     }
 
     private func settings() {
         resetChecks()
         editing = false
-        showingSettings = true
+        store.path.append(.sources)
     }
 
     private func close() {
         resetChecks()
         action = .stop(nil)
         editing = false
-        dismiss()
+        store.path.removeAll()
     }
 
     private func run(_ search: SearchRequest) async {
         guard !Task.isCancelled, request == search else { return }
         loading.removeAll()
-        guard !search.action.stopped, !search.term.isEmpty, search.term.utf8.count <= 512 else { return }
+        guard search.action != .typing, !search.action.stopped, !search.term.isEmpty,
+              search.term.utf8.count <= 512 else { return }
         var work = [String: Int]()
         for id in search.targets {
             if case .next(let page, _) = search.action, search.scope == .line(id) {
@@ -649,17 +597,19 @@ struct SearchView: View {
                 work[id] = 1
             }
         }
-        guard !work.isEmpty else { return }
+        guard !work.isEmpty else { verifyFirstPage(search); return }
         loading = Set(work.keys)
-        if search.action == .typing {
-            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-        }
         await withTaskGroup(of: SearchResponse.self) { group in
             for id in search.targets {
                 guard let page = work[id] else { continue }
                 group.addTask {
-                    let tracks = try? await CatalogSearch.search(search.term, source: id, page: page)
-                    return SearchResponse(id: id, page: page, tracks: tracks)
+                    do {
+                        let tracks = try await CatalogSearch.search(search.term, source: id, page: page)
+                        return SearchResponse(id: id, page: page, tracks: tracks)
+                    } catch {
+                        return SearchResponse(id: id, page: page, tracks: nil,
+                                              limited: await CatalogSearch.isLimited(id))
+                    }
                 }
             }
             for await response in group {
@@ -673,11 +623,22 @@ struct SearchView: View {
                 loading.remove(response.id)
             }
         }
+        verifyFirstPage(search)
+    }
+
+    private func verifyFirstPage(_ search: SearchRequest) {
+        guard !Task.isCancelled, request == search, !online.isEmpty, !search.action.stopped,
+              checking == nil, checked.isEmpty, !store.connection.offline,
+              lines.contains(where: { supported.contains($0.id) }) else { return }
+        // The keyboard and recent-search suggestions never issue searches.
+        // Allow a small audio check only after a committed query.
+        guard search.action != .typing else { return }
+        verify(online, automatic: true)
     }
 }
 
 private enum SearchScope: Hashable, Sendable {
-    case all, local, line(String)
+    case all, line(String)
 }
 
 private enum SearchAction: Equatable, Sendable {
@@ -685,27 +646,6 @@ private enum SearchAction: Equatable, Sendable {
     var stopped: Bool {
         if case .stop = self { return true }
         return false
-    }
-}
-
-private struct LibrarySearch: Equatable, Sendable {
-    let term: String
-    let tracks: [Track]
-
-    // A large imported library should not block the keyboard or cause the
-    // local filter to run again each time another catalog returns results.
-    func find() async -> [Track] {
-        guard !term.isEmpty else { return [] }
-        let words = term.split(whereSeparator: \.isWhitespace).map(String.init)
-        var matches = [Track]()
-        for track in tracks where track.online == nil {
-            if Task.isCancelled { return [] }
-            let fields = [track.title, track.artist, track.album]
-            if words.allSatisfy({ word in fields.contains { $0.localizedStandardContains(word) } }) {
-                matches.append(track)
-            }
-        }
-        return matches
     }
 }
 
@@ -723,7 +663,6 @@ private struct SearchRequest: Equatable, Sendable {
     var targets: [String] {
         switch scope {
         case .all: return enabled
-        case .local: return []
         case .line(let id): return enabled.contains(id) ? [id] : []
         }
     }
@@ -733,15 +672,18 @@ private struct SearchResponse: Sendable {
     let id: String
     let page: Int
     let tracks: [Track]?
+    var limited = false
 }
 
 private struct SearchPage {
     var tracks = [Track]()
     var number = 0
     var failed = false
+    var limited = false
     var canContinue = false
 
     mutating func merge(_ response: SearchResponse) {
+        limited = response.limited
         guard let incoming = response.tracks else {
             failed = true
             return

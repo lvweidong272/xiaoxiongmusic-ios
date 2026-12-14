@@ -75,4 +75,28 @@ final class RecommendationEngineTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(Track.self, from: encoder.encode(track)), track)
         XCTAssertEqual(try decoder.decode([UUID: ListeningStats].self, from: encoder.encode(stats)), stats)
     }
+
+    func testPickedStylesBoostRealMetadataAndDoNotMatchSubstringsOfEnglishWords() {
+        var ambient = song("A"), jazz = song("B"), rock = song("C"), miss = song("D")
+        ambient.genre = "Ambient"
+        jazz.genre = "Smooth Jazz"
+        rock.genre = "Alternative Rock"
+        miss.genre = "Rocket Science"
+        let taste = RadioTaste(genres: ["爵士", "摇滚"])
+        let results = RecommendationEngine.rank([ambient, miss, jazz, rock], stats: [:], now: now, taste: taste)
+        XCTAssertEqual(results.map(\.id), [jazz.id, rock.id, ambient.id, miss.id])
+        XCTAssertEqual(results.prefix(2).map(\.reason), ["偏好 · 爵士", "偏好 · 摇滚"])
+        XCTAssertNil(taste.match(miss))
+    }
+
+    func testAnExplicitDislikeStaysExcludedEvenIfGenreAndArtistArePreferred() {
+        var rejected = song("雨"), related = song("雨"), alternate = song("风")
+        rejected.genre = "民谣"
+        related.genre = "Folk"
+        alternate.genre = "Folk"
+        let stats = [rejected.id: ListeningStats(isDisliked: true)]
+        let results = RecommendationEngine.rank([related, rejected, alternate], stats: stats, now: now,
+                                                taste: RadioTaste(genres: ["民谣"]))
+        XCTAssertEqual(results.map(\.id), [alternate.id, related.id])
+    }
 }

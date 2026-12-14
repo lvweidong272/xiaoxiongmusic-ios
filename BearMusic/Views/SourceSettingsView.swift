@@ -3,13 +3,11 @@ import UniformTypeIdentifiers
 
 struct SourceSettingsView: View {
     @EnvironmentObject private var store: MusicStore
-    @Environment(\.dismiss) private var dismiss
     @State private var showingFiles = false
-    @State private var showingAddress = false
+    @State private var initialized = false
     @State private var address = ""
     @State private var endpoint = ""
     @State private var pending: SourceImport?
-    @State private var approved: SourceImport?
     @State private var confirm: DestructiveAction?
     @State private var activity: Activity?
     @State private var work: Task<Void, Never>?
@@ -27,108 +25,106 @@ struct SourceSettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 25) {
-                    overview
-                    importSection
-                    endpointSection
-                    lineSection
-                    playbackSection
-                    cacheSection
+        ScrollView {
+            VStack(alignment: .leading, spacing: 25) {
+                overview
+                importSection
+                endpointSection
+                lineSection
+                playbackSection
+                cacheSection
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+            .disabled(activity != nil)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background {
+            ZStack(alignment: .top) {
+                Color.midnight
+                LinearGradient(colors: [.auroraLilac.opacity(0.15), .clear],
+                               startPoint: .topLeading, endPoint: .bottom)
+                    .frame(height: 380)
+            }.ignoresSafeArea()
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let activity {
+                HStack(spacing: 13) {
+                    ProgressView().controlSize(.small)
+                    Text(activity.rawValue).font(.subheadline)
+                    Spacer()
+                    Button("取消", action: cancel)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
-                .disabled(activity != nil)
+                .padding(.horizontal, 20)
+                .frame(minHeight: 48)
+                .background(.regularMaterial)
             }
-            .scrollDismissesKeyboard(.interactively)
-            .background {
-                ZStack(alignment: .top) {
-                    Color.midnight
-                    LinearGradient(colors: [.auroraLilac.opacity(0.15), .clear],
-                                   startPoint: .topLeading, endPoint: .bottom)
-                        .frame(height: 380)
-                }.ignoresSafeArea()
+        }
+        .navigationTitle("音源与播放")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.json, .javaScript, .plainText, .data]) { result in
+            switch result {
+            case .success(let url):
+                run(.reading) {
+                    let text = try await SourceImport.read(url)
+                    try review(text, from: nil)
+                }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { store.message = "无法打开所选文件，请重新选择。" }
             }
-            .safeAreaInset(edge: .bottom) {
-                if let activity {
-                    HStack(spacing: 13) {
-                        ProgressView().controlSize(.small)
-                        Text(activity.rawValue).font(.subheadline)
-                        Spacer()
-                        Button("取消", action: cancel)
+        }
+        .navigationDestination(item: $pending) { item in
+            SourceImportReview(item: item) {
+                guard pending?.id == item.id else { return }
+                pending = nil
+                install(item)
+            }
+        }
+        .alert("音源与播放", isPresented: Binding(
+            get: { store.message != nil && pending == nil },
+            set: { if !$0 { store.message = nil } }
+        )) {
+            Button("好") { store.message = nil }
+        } message: {
+            Text(store.message ?? "")
+        }
+        .confirmationDialog(
+            confirm == .clear ? "清空音频缓存？" : "移除当前 LX 脚本？",
+            isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
+            titleVisibility: .visible,
+            presenting: confirm
+        ) { action in
+            Button(action == .clear ? "清空缓存" : "移除脚本", role: .destructive) {
+                switch action {
+                case .clear:
+                    run(.clearing) {
+                        await store.clearAudioCache()
+                        usage = await AudioCache.shared.sizeMB()
                     }
-                    .padding()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-                    .padding(.horizontal)
+                case .remove:
+                    store.lx.remove()
+                    store.sourceChanged()
                 }
             }
-            .navigationTitle("音源与播放")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { cancel(); dismiss() }
-                }
-            }
-            .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.json, .javaScript, .plainText, .data]) { result in
-                switch result {
-                case .success(let url):
-                    run(.reading) {
-                        let text = try await SourceImport.read(url)
-                        try review(text, from: nil)
-                    }
-                case .failure(let error):
-                    if (error as? CocoaError)?.code != .userCancelled { store.message = "无法打开所选文件，请重新选择。" }
-                }
-            }
-            .sheet(item: $pending, onDismiss: {
-                guard let approved else { return }
-                self.approved = nil
-                install(approved)
-            }) { item in
-                SourceImportReview(item: item) {
-                    approved = item
-                    pending = nil
-                }
-            }
-            .alert("音源与播放", isPresented: Binding(
-                get: { store.message != nil && pending == nil },
-                set: { if !$0 { store.message = nil } }
-            )) {
-                Button("好") { store.message = nil }
-            } message: {
-                Text(store.message ?? "")
-            }
-            .confirmationDialog(
-                confirm == .clear ? "清空音频缓存？" : "移除当前 LX 脚本？",
-                isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
-                titleVisibility: .visible,
-                presenting: confirm
-            ) { action in
-                Button(action == .clear ? "清空缓存" : "移除脚本", role: .destructive) {
-                    switch action {
-                    case .clear:
-                        run(.clearing) {
-                            await store.clearAudioCache()
-                            usage = await AudioCache.shared.sizeMB()
-                        }
-                    case .remove:
-                        store.lx.remove()
-                        store.sourceChanged()
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: { action in
-                Text(action == .clear ? "已导入的本地音乐和歌词会保留。" : "线路配置会保留。依赖该脚本的歌曲可能无法再次播放。")
-            }
+            Button("取消", role: .cancel) {}
+        } message: { action in
+            Text(action == .clear ? "仅清理临时缓存，已下载的歌曲、本地音乐和歌词会保留。" : "线路配置会保留。依赖该脚本的歌曲可能无法再次播放。")
         }
         .preferredColorScheme(.dark)
         .tint(.polarMint)
         .task {
-            endpoint = store.settings.audioEndpoint ?? ""
+            if !initialized {
+                endpoint = store.settings.audioEndpoint ?? ""
+                initialized = true
+            }
+            guard usage == nil else { return }
             usage = await AudioCache.shared.sizeMB()
         }
-        .onDisappear { cancel() }
+        .onDisappear {
+            // Pushing a review page is part of the same operation. Only
+            // cancel outstanding requests when leaving settings itself.
+            if pending == nil && !showingFiles { cancel() }
+        }
     }
 
     private var overview: some View {
@@ -184,44 +180,35 @@ struct SourceSettingsView: View {
 
     private var importSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            heading("导入音源", "square.and.arrow.down")
+            heading("音源链接", "link")
+            note("粘贴公开的 HTTPS 链接，支持 JSON 线路配置或 LX 脚本。读取后会先显示预览。")
             HStack(spacing: 10) {
-                Button {
-                    addressFocused = false
-                    showingFiles = true
-                } label: {
-                    Label("选择文件", systemImage: "folder")
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                }
-                Button {
-                    showingAddress.toggle()
-                    addressFocused = showingAddress
-                } label: {
-                    Label(showingAddress ? "收起链接" : "使用链接", systemImage: "link")
-                        .frame(maxWidth: .infinity, minHeight: 32)
-                }
+                TextField("https://…", text: $address)
+                    .focused($addressFocused)
+                    .keyboardType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.go)
+                    .onSubmit(download)
+                    .padding(12)
+                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                Button("预览", action: download)
+                    .buttonStyle(.borderedProminent)
+                    .foregroundStyle(Color.midnight)
+                    .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .buttonStyle(.bordered)
-            .font(.subheadline.weight(.medium))
-            if showingAddress {
-                HStack(spacing: 10) {
-                    TextField("https://…", text: $address)
-                        .focused($addressFocused)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .submitLabel(.go)
-                        .onSubmit(download)
-                        .padding(12)
-                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
-                    Button("读取", action: download)
-                        .buttonStyle(.borderedProminent)
-                        .foregroundStyle(Color.midnight)
-                        .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                note("只填写公开 HTTPS 地址，请勿粘贴密码或登录凭据。导入 JSON 链接后会保存订阅地址。")
+            note("导入 JSON 后会保存订阅地址。请勿粘贴密码或登录凭据。脚本仅在确认信任后运行。")
+            Button {
+                addressFocused = false
+                showingFiles = true
+            } label: {
+                Label("从文件导入 JSON 或 JS", systemImage: "folder")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .frame(minHeight: 44)
             }
-            note("支持 Windows 版线路配置（JSON）和 LX 脚本（JS），文件不超过 1 MB。配置更新不会自动安装或执行新脚本。")
+            .buttonStyle(.plain)
+            note("支持 Windows 版线路配置。文件不超过 1 MB，配置更新不会自动安装或运行新脚本。")
         }
     }
 
@@ -330,7 +317,7 @@ struct SourceSettingsView: View {
 
     private var cacheSection: some View {
         VStack(alignment: .leading, spacing: 11) {
-            heading("音频缓存", "internaldrive")
+            heading("临时缓存", "internaldrive")
             card {
                 HStack {
                     Text("缓存上限")
@@ -359,7 +346,7 @@ struct SourceSettingsView: View {
                 } else {
                     ProgressView("正在计算占用空间").controlSize(.small)
                 }
-                note("非计费网络下连续播放后自动缓存，在「我的 → 已缓存」离线听。关闭后停止新增，清空不会删除本地音乐。iOS 可回收缓存。")
+            note("非计费网络下连续播放后自动暂存，可在「我的 → 临时缓存」查看。关闭后停止新增。iOS 可能回收缓存，清空不会删除已下载或导入的歌曲。")
             }
         }
     }
@@ -440,7 +427,6 @@ struct SourceSettingsView: View {
             guard (200..<300).contains(response.statusCode) else { throw SourceImport.Failure.unavailable }
             try review(response.body, from: link)
             address = ""
-            showingAddress = false
         }
     }
 
@@ -558,7 +544,10 @@ private struct SourceLineRow: View {
     }
 }
 
-private struct SourceImport: Identifiable {
+private struct SourceImport: Identifiable, Hashable {
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
     enum Kind { case script, config }
     enum Failure: LocalizedError {
         case unavailable, encoding
@@ -615,46 +604,42 @@ private struct SourceImport: Identifiable {
 private struct SourceImportReview: View {
     let item: SourceImport
     let install: () -> Void
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Image(systemName: item.kind == .script ? "exclamationmark.shield.fill" : "list.bullet.rectangle")
-                        .font(.largeTitle)
-                        .foregroundStyle(item.kind == .script ? Color.berry : Color.polarMint)
-                    Text(item.name).font(.title2.bold()).lineLimit(3)
-                    if !item.detail.isEmpty { Text(item.detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(3) }
-                    Label(item.link.flatMap { URL(string: $0)?.host } ?? "所选本地文件", systemImage: "doc.text")
-                        .lineLimit(2).truncationMode(.middle)
-                    if item.kind == .script {
-                        Text("确认后会立即运行脚本，并在请求播放地址或歌词时再次运行。脚本可以读取当前歌曲的公开资料，向第三方 HTTPS 服务发送请求。")
-                        Text("名称和作者由脚本自行声明。仅导入你信任的脚本，成功后会替换当前脚本。部分依赖特殊加密或登录的脚本无法使用。")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("将替换当前线路配置，保留已安装的 LX 脚本。该配置不提供账号、会员或额外播放权限。")
-                        Text(item.link == nil ? "导入本地配置会取消当前链接订阅。" : "该链接会保存为订阅地址。刷新订阅时会重新下载线路配置。")
-                            .foregroundStyle(.secondary)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Image(systemName: item.kind == .script ? "exclamationmark.shield.fill" : "list.bullet.rectangle")
+                    .font(.largeTitle)
+                    .foregroundStyle(item.kind == .script ? Color.berry : Color.polarMint)
+                Text(item.name).font(.title2.bold()).lineLimit(3)
+                if !item.detail.isEmpty { Text(item.detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(3) }
+                Label(item.link.flatMap { URL(string: $0)?.host } ?? "所选本地文件", systemImage: "doc.text")
+                    .lineLimit(2).truncationMode(.middle)
+                if item.kind == .script {
+                    Text("确认后会立即运行脚本，并在请求播放地址或歌词时再次运行。脚本可以读取当前歌曲的公开资料，向第三方 HTTPS 服务发送请求。")
+                    Text("名称和作者由脚本自行声明。仅导入你信任的脚本，成功后会替换当前脚本。部分依赖特殊加密或登录的脚本无法使用。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("将替换当前线路配置，保留已安装的 LX 脚本。该配置不提供账号、会员或额外播放权限。")
+                    Text(item.link == nil ? "导入本地配置会取消当前链接订阅。" : "该链接会保存为订阅地址。刷新订阅时会重新下载线路配置。")
+                        .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(22)
             }
-            .safeAreaInset(edge: .bottom) {
-                Button(action: install) {
-                    Text(item.kind == .script ? "我信任此脚本，运行并安装" : "确认导入配置")
-                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 7)
-                }
-                .buttonStyle(.borderedProminent)
-                .foregroundStyle(Color.midnight)
-                .padding()
-            }
-            .background(Color.midnight.ignoresSafeArea())
-            .navigationTitle(item.kind == .script ? "确认脚本来源" : "检查线路配置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(22)
         }
+        .safeAreaInset(edge: .bottom) {
+            Button(action: install) {
+                Text(item.kind == .script ? "我信任此脚本，运行并安装" : "确认导入配置")
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 7)
+            }
+            .buttonStyle(.borderedProminent)
+            .foregroundStyle(Color.midnight)
+            .padding()
+        }
+        .background(Color.midnight.ignoresSafeArea())
+        .navigationTitle(item.kind == .script ? "确认脚本来源" : "检查线路配置")
+        .navigationBarTitleDisplayMode(.inline)
         .tint(.polarMint)
     }
 }

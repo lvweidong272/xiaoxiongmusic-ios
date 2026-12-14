@@ -7,6 +7,7 @@ struct ResolvedAudio: Sendable {
     let quality: String
     let source: String
     let cached: Bool
+    var cloudID: String? = nil
     var label: String {
         let name = SoundQuality(rawValue: quality)?.name ?? "源端音质"
         return cached ? "\(name) · 缓存" : name
@@ -59,105 +60,152 @@ enum PlaybackResolver {
     }
 
     enum Failure: LocalizedError {
-        case noSource, access, offline, invalid, unavailable
+        case noSource, access, offline, invalid, unavailable, restricted
 
         var errorDescription: String? {
             switch self {
-            case .noSource: return "这条线路已关闭。请在音源设置中启用，或换个版本。"
-            case .access: return "未取得可播地址。请改选版本，或在音源设置中导入支持这条线路的 LX 脚本。"
-            case .offline: return "网络不可用，这首歌还没有缓存。可播放已缓存或本地歌曲。"
+            case .noSource: return "没有启用能播放这首歌的线路。请在音源设置里开启线路。"
+            case .access: return "目录有这首歌，但可用线路没找到相同录音。请换一个已验证的版本。"
+            case .offline: return "当前离线。可播放已下载、已缓存或导入的歌曲。"
             case .invalid: return "返回的地址不是可播放的 HTTPS 音频。"
-            case .unavailable: return "这首歌暂时无法播放。"
+            case .unavailable: return "音频连接失败，稍后可重试。"
+            case .restricted: return "音源没有提供这个版本的完整播放权限，试试其他版本。"
             }
         }
     }
 
+    typealias CloudLookup = @Sendable (String, Bool) async -> CloudAudio
+
     static func find(_ track: Track, config: SourceConfig, lx: LXSource,
                      constrained: Bool, offline: Bool, ignoring badURL: URL? = nil,
                      pool: [Track] = [], limitLookup: Bool = false,
+                     failures: PlaybackRecovery = PlaybackRecovery(), downloaded: ResolvedAudio? = nil,
                      endpointTransport: LXTransport = .live,
+                     cloud: @escaping CloudLookup = { await CloudAudioLookup.shared.get($0, standard: $1) },
                      verify: Verify? = nil) async throws -> ResolvedAudio {
         guard let original = track.online else { throw Failure.invalid }
         try Task.checkCancellation()
-        let verifyAudio: Verify = verify ?? { await probe($0) }
+        var rejected = failures.failedURLs
+        if let badURL { rejected.insert(badURL) }
+        if let audio = downloaded, audio.url.isFileURL, !rejected.contains(audio.url),
+           FileManager.default.fileExists(atPath: audio.url.path) { return audio }
         let active = config.active
         let supported = active.first { $0.id == original.source }
         let levels = config.quality.levels(constrained: constrained, supported: supported?.levels ?? [])
         if config.cacheMB > 0 || offline {
-            let candidates = offline ? [levels[0].rawValue, "hires", "lossless", "exhigh", "standard", "native"] :
+            let available = offline ? [levels[0].rawValue, "hires", "lossless", "exhigh", "standard", "native"] :
                 [levels[0].rawValue] + (config.quality == .auto ? ["standard", "native"] : [])
-            for level in candidates {
-                if let file = await AudioCache.shared.cached(track.id, level: level), file != badURL {
+            for level in available {
+                if let file = await AudioCache.shared.cached(track.id, level: level), !rejected.contains(file) {
                     return ResolvedAudio(url: file, quality: level, source: original.source, cached: true)
                 }
             }
         }
         guard !offline else { throw Failure.offline }
-        guard supported != nil else { throw Failure.noSource }
-        if let item = checked[original.key], item.expiry > Date(), !item.audio.cached, item.audio.url != badURL,
-           item.limited == constrained, active.contains(where: { $0.id == item.audio.source }) {
+        guard !active.isEmpty else { throw Failure.noSource }
+        let verifyAudio: Verify = verify ?? { await probe($0) }
+        let usable: Verify = { url in
+            guard !Task.isCancelled, !rejected.contains(url), let target = await verifyAudio(url),
+                  !rejected.contains(target) else { return nil }
+            return target
+        }
+        func remembered(_ key: String) -> ResolvedAudio? {
+            guard let item = checked[key], item.expiry > Date(), !item.audio.cached,
+                  !rejected.contains(item.audio.url), item.limited == constrained,
+                  !failures.failedSources.contains(item.audio.source),
+                  active.contains(where: { $0.id == item.audio.source }) else { return nil }
             return item.audio
         }
+        if let item = remembered(original.key) { return item }
+
+        // Only contact enabled providers that can actually resolve this recording.
+        // A stream failure moves that provider behind the remaining providers.
+        var routes = active.filter {
+            $0.id == "wy" || lx.sources[$0.id] != nil || config.endpointSources.contains($0.id) ||
+            ($0.id == original.source && original.url != nil)
+        }
+        func priority(_ line: SourceLine) -> Int {
+            let failed = failures.failedSources.contains(line.id) ? 100 : 0
+            if line.id == original.source { return failed }
+            if pool.contains(where: { $0.online?.source == line.id && SongMatch.sameRecording(track, $0) }) {
+                return failed + 1
+            }
+            return failed + (line.id == "wy" ? 2 : 3)
+        }
+        routes.sort { priority($0) < priority($1) }
+        let deadline = Date().addingTimeInterval(limitLookup ? 9 : 22)
         var gatewayError: AudioEndpoint.Failure?
-        if let address = config.audioEndpoint, config.endpointSources.contains(original.source) {
-            do {
-                let audio = try await resolveEndpoint(address, song: original, duration: track.duration, levels: levels,
-                                                      badURL: badURL, transport: endpointTransport, verify: verifyAudio)
-                return audio
-            } catch let error as AudioEndpoint.Failure {
-                gatewayError = error
-            } catch {
-                try Task.checkCancellation()
-                gatewayError = .restricted
-            }
-        }
-        if let result = try await direct(track, levels: levels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
-        // Only switch editions when title, artist and running time all match.
-        var alternatives = [String]()
-        for line in active where line.id != original.source {
-            if line.id == "wy" { alternatives.insert(line.id, at: 0) }
-            else if lx.sources[line.id] != nil { alternatives.append(line.id) }
-        }
-        for source in alternatives.prefix(2) {
+        var restricted = false
+        var throttled = false
+        var tried = Set<String>()
+        for line in routes {
             try Task.checkCancellation()
-            let known = pool.first { $0.online?.source == source && SongMatch.sameRecording(track, $0) }
-            let exact: Track
-            if let known {
-                exact = known
-            } else {
-                if limitLookup && pool.contains(where: { $0.online?.source == source }) { continue }
-                guard let songs = try? await CatalogSearch.search("\(track.title) \(track.artist)", source: source),
-                      let match = songs.first(where: { SongMatch.sameRecording(track, $0) }) else { continue }
-                exact = match
+            guard Date() < deadline else { break }
+            var matches = [Track]()
+            if line.id == original.source { matches.append(track) }
+            if line.id == "wy", original.source != "wy", let id = track.alternateCloudID,
+               CloudAudio.validID(id) {
+                var prior = track
+                prior.online = OnlineSong(source: "wy", songID: id)
+                matches.append(prior)
             }
-            let options = active.first { $0.id == source }?.levels ?? []
-            let fallbackLevels = config.quality.levels(constrained: constrained, supported: options)
-            if let key = exact.online?.key, let item = checked[key], item.expiry > Date(),
-               !item.audio.cached, item.audio.url != badURL, item.limited == constrained,
-               item.audio.source == source {
-                return item.audio
+            let known = pool.filter {
+                $0.online?.source == line.id && $0.online?.key != original.key && SongMatch.sameRecording(track, $0)
             }
-            if let result = try await direct(exact, levels: fallbackLevels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
+            matches.append(contentsOf: known.prefix(2))
+            if matches.isEmpty {
+                if limitLookup && pool.contains(where: { $0.online?.source == line.id }) { continue }
+                let query = "\(track.title) \(track.artist)"
+                do {
+                    let result = try await CatalogSearch.search(query, source: line.id)
+                    matches = Array(result.filter { SongMatch.sameRecording(track, $0) }.prefix(2))
+                } catch CatalogSearch.Failure.rateLimited { throttled = true }
+                catch { try Task.checkCancellation() }
+            }
+            let options = config.quality.levels(constrained: constrained, supported: line.levels)
+            for candidate in matches {
+                try Task.checkCancellation()
+                guard Date() < deadline, let song = candidate.online, tried.insert(song.key).inserted else { continue }
+                if let item = remembered(song.key) { return item }
+                if let endpoint = config.audioEndpoint, config.endpointSources.contains(line.id), gatewayError != .denied {
+                    do {
+                        return try await resolveEndpoint(endpoint, song: song, duration: candidate.duration,
+                            levels: options, transport: endpointTransport, verify: usable)
+                    } catch let error as AudioEndpoint.Failure {
+                        gatewayError = error
+                    } catch {
+                        try Task.checkCancellation()
+                        gatewayError = .restricted
+                    }
+                }
+                do {
+                    if let result = try await direct(candidate, levels: options, lx: lx,
+                                                     cloud: cloud, verify: usable) { return result }
+                } catch Failure.restricted { restricted = true }
+            }
         }
         try Task.checkCancellation()
         if let gatewayError { throw gatewayError }
+        if restricted { throw Failure.restricted }
+        if throttled { throw CatalogSearch.Failure.rateLimited }
+        if supported == nil && routes.isEmpty { throw Failure.noSource }
         throw Failure.access
     }
 
     private static func resolveEndpoint(_ address: String, song: OnlineSong, duration: Double,
-                                        levels: [SoundQuality], badURL: URL?, transport: LXTransport,
+                                        levels: [SoundQuality], transport: LXTransport,
                                         verify: Verify) async throws -> ResolvedAudio {
         let endpoint = try AudioEndpoint.endpoint(address)
         for quality in levels {
             try Task.checkCancellation()
             let input = LXRequest(url: endpoint.absoluteString, method: "POST",
                                   headers: ["Content-Type": "application/json", "Accept": "application/json"],
-                                  body: try AudioEndpoint.body(song, quality: quality), timeout: 8_000)
+                                  body: try AudioEndpoint.body(song, quality: quality), timeout: 6_000)
             let response = try await transport.perform(input)
             do {
                 let media = try AudioEndpoint.decode(status: response.statusCode, body: response.body, duration: duration)
                 let url = try await transport.checkedURL(media.url.absoluteString)
-                if url != badURL, let checked = await verify(url), checked != badURL {
+                if let checked = await verify(url) {
                     return ResolvedAudio(url: checked, quality: media.quality, source: song.source, cached: false)
                 }
             } catch AudioEndpoint.Failure.unsupported { continue }
@@ -166,29 +214,49 @@ enum PlaybackResolver {
     }
 
     private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource,
-                               badURL: URL?, verify: Verify) async throws -> ResolvedAudio? {
+                               cloud: CloudLookup, verify: Verify) async throws -> ResolvedAudio? {
         guard let song = track.online else { return nil }
         if let allowed = lx.sources[song.source] {
-            let available = levels.filter { allowed.contains($0.lx) }
-            for option in available {
+            for option in levels where allowed.contains(option.lx) {
                 try Task.checkCancellation()
-                if let url = try? await lx.resolve(track, quality: option.lx), url != badURL,
-                   let actual = await verify(url), actual != badURL {
-                    return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
-                }
+                do {
+                    let url = try await lx.resolve(track, quality: option.lx)
+                    if let actual = await verify(url) {
+                        return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
+                    }
+                } catch LXError.timeout { break }
+                catch { try Task.checkCancellation() }
             }
         }
         try Task.checkCancellation()
-        let directURL: URL?
-        if let url = song.url {
-            directURL = try? await LXTransport.live.checkedURL(url)
-        } else if song.source == "wy", song.songID.allSatisfy(\.isNumber), !song.songID.isEmpty {
-            directURL = URL(string: "https://music.163.com/song/media/outer/url?id=\(song.songID).mp3")
-        } else {
-            directURL = nil
-        }
-        if let directURL, let actual = await verify(directURL), actual != badURL {
+        if let raw = song.url,
+           let url = try? await LXTransport.live.checkedURL(raw),
+           let actual = await verify(url) {
             return ResolvedAudio(url: actual, quality: "native", source: song.source, cached: false)
+        }
+        guard song.source == "wy", CloudAudio.validID(song.songID) else { return nil }
+        let standard = !levels.contains(.exhigh)
+        let result = await cloud(song.songID, standard)
+        switch result {
+        case .restricted: throw Failure.restricted
+        case .available(let url, let quality):
+            if let actual = await verify(url) {
+                return ResolvedAudio(url: actual, quality: quality.rawValue, source: song.source,
+                                     cached: false, cloudID: song.songID)
+            }
+            if !standard && quality != .standard, !Task.isCancelled,
+               case let .available(backup, lower) = await cloud(song.songID, true),
+               backup != url, let actual = await verify(backup) {
+                return ResolvedAudio(url: actual, quality: lower.rawValue, source: song.source,
+                                     cached: false, cloudID: song.songID)
+            }
+        case .unknown:
+            // The legacy public link is only a fallback for a missing API response.
+            // Never follow a refusal or preview-only response with another URL request.
+            if let url = URL(string: "https://music.163.com/song/media/outer/url?id=\(song.songID).mp3"),
+               let actual = await verify(url) {
+                return ResolvedAudio(url: actual, quality: "native", source: song.source, cached: false)
+            }
         }
         return nil
     }

@@ -76,4 +76,14 @@ final class SourceConfigTests: XCTestCase {
         candidate.title += " (Live)"
         XCTAssertFalse(SongMatch.sameRecording(song, candidate))
     }
+
+    func testGuestOrderAndWidthMayDifferButNoGuestCanBeDropped() {
+        let original = Track(title: "音乐 A", artist: "甲 / 乙", album: "", filename: "", duration: 189)
+        var version = original
+        version.artist = "乙、甲"
+        version.title = "音乐Ａ"
+        XCTAssertTrue(SongMatch.sameRecording(original, version))
+        version.artist = "甲"
+        XCTAssertFalse(SongMatch.sameRecording(original, version))
+    }
 }

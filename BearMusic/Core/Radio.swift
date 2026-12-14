@@ -34,58 +34,100 @@ extension MusicLibrary {
         return nil
     }
 
-    func radio(_ mode: RadioMode, count: Int = 30, offlineCache: Set<UUID>? = nil) -> [Track] {
+    func radio(_ mode: RadioMode, count: Int = 30, offlineCache: Set<UUID>? = nil,
+               taste: RadioTaste = RadioTaste()) -> [Track] {
         var random = SystemRandomNumberGenerator()
-        return radio(mode, count: count, now: Date(), using: &random, offlineCache: offlineCache)
+        return radio(mode, count: count, now: Date(), using: &random, offlineCache: offlineCache, taste: taste)
     }
 
     func radio<R: RandomNumberGenerator>(
-        _ mode: RadioMode, count: Int, now: Date, using random: inout R, offlineCache: Set<UUID>? = nil
+        _ mode: RadioMode, count: Int, now: Date, using random: inout R, offlineCache: Set<UUID>? = nil,
+        taste: RadioTaste = RadioTaste()
     ) -> [Track] {
         guard count > 0, !tracks.isEmpty else { return [] }
-        let ranked = RecommendationEngine.rank(collection, stats: stats, now: now)
-        var choices: [RadioChoice] = []
-        for item in ranked {
-            if let offlineCache, item.track.online != nil, !offlineCache.contains(item.id) { continue }
-            let history = stats[item.id] ?? ListeningStats()
-            if mode == .favorites && !history.isFavorite { continue }
-            var score = item.score + Double.random(in: -1.5...1.5, using: &random)
-            if mode == .discovery && history.unheard { score += 24 }
-            if mode == .dj && RadioChoice.isEnergetic(item.track) { score += 7 }
-            // A new library has a selected track before its first play. Only defer an audible one.
-            if item.id == queue.currentID && !history.unheard { score -= 35 }
-            choices.append(RadioChoice(item.track, score: score))
+        let available = collection.filter { track in
+            guard let offlineCache else { return true }
+            return track.online == nil || offlineCache.contains(track.id)
         }
-        choices.sort { $0.score > $1.score }
+        return radioMix(mode, local: available, online: [], taste: taste, count: count, now: now, using: &random)
+    }
 
-        // A bounded look-ahead keeps long queues inexpensive. Swapping, rather than drawing
-        // with replacement, guarantees stable preloading and no repeats within a session.
-        let limit = min(count, choices.count)
-        for index in choices.indices.prefix(limit).dropFirst() {
-            let previous = choices[index - 1]
-            let earlier = index >= 2 ? choices[index - 2] : nil
-            let window = index..<min(index + 12, choices.count)
-            var best = index
-            var bestScore = -Double.infinity
-            for next in window {
-                let candidate = choices[next]
-                var adjusted = candidate.score
-                if mode == .dj, let genre = previous.genre, candidate.genre == genre { adjusted += 3.5 }
-                if let artist = previous.artist, candidate.artist == artist {
-                    if earlier?.artist == artist {
-                        adjusted -= 6
-                    } else {
-                        adjusted += mode == .dj ? 1.5 : -2
-                    }
-                }
-                if adjusted > bestScore {
-                    bestScore = adjusted
-                    best = next
-                }
+    /// Mix known recordings and catalog hits without mutating the queue. This lets
+    /// the caller complete/cancel network lookups before committing one stable order.
+    func radioMix(_ mode: RadioMode, local: [Track], online: [Track],
+                  taste: RadioTaste = RadioTaste(), count: Int = 24) -> [Track] {
+        var random = SystemRandomNumberGenerator()
+        return radioMix(mode, local: local, online: online, taste: taste,
+                        count: count, now: Date(), using: &random)
+    }
+
+    func radioMix<R: RandomNumberGenerator>(_ mode: RadioMode, local: [Track], online: [Track],
+                                           taste: RadioTaste, count: Int, now: Date, using random: inout R) -> [Track] {
+        guard count > 0 else { return [] }
+        let known = collection
+        let knownIDs = Set(known.map(\.id))
+        let byKey = Dictionary(known.compactMap { track in track.online.map { ($0.key, track) } },
+                               uniquingKeysWith: { first, _ in first })
+        let byTitle = Dictionary(grouping: known, by: RadioChoice.titleKey)
+        var seenIDs = Set<UUID>(), seenKeys = Set<String>()
+        var titles = [String: [Track]]()
+        var pool = [Track]()
+        for candidate in local + (mode == .favorites ? [] : online) {
+            let key = RadioChoice.titleKey(candidate)
+            let matches = byTitle[key] ?? []
+            // Never replace an available file or cached item with another provider's
+            // uncached copy. Resolve only newly returned catalog identifiers.
+            let item: Track
+            if knownIDs.contains(candidate.id) {
+                item = candidate
+            } else {
+                item = candidate.online.flatMap { byKey[$0.key] }
+                    ?? matches.first { SongMatch.sameRecording($0, candidate) } ?? candidate
             }
-            choices.swapAt(index, best)
+            guard !isDisliked(item), !(mode == .favorites && !isFavorite(item)),
+                  !matches.contains(where: { isDisliked($0) && SongMatch.sameRecording($0, candidate) }),
+                  seenIDs.insert(item.id).inserted else { continue }
+            if let onlineKey = item.online?.key, !seenKeys.insert(onlineKey).inserted { continue }
+            if titles[key]?.contains(where: { SongMatch.sameRecording($0, item) }) == true { continue }
+            titles[key, default: []].append(item)
+            pool.append(item)
         }
-        return choices.prefix(limit).map(\.track)
+        let eligible = Set(pool.map(\.id))
+        let ranked = RecommendationEngine.rank(known + pool, stats: stats, now: now, taste: taste)
+        var familiar = [RadioChoice](), fresh = [RadioChoice](), deferred = [RadioChoice]()
+        for entry in ranked where eligible.contains(entry.id) {
+            let history = stats[entry.id] ?? ListeningStats()
+            let energetic = mode == .dj && RadioChoice.isEnergetic(entry.track)
+            let score = entry.score + (energetic ? 7 : 0) + Double.random(in: -1.2...1.2, using: &random)
+            let choice = RadioChoice(entry.track, score: score)
+            let recent = history.lastPlayedAt.map { now.timeIntervalSince($0) < 30 * 60 } ?? false
+            if (entry.id == queue.currentID && !history.unheard) || recent ||
+                (history.skips >= 2 && history.skips > history.completions && !history.isFavorite) {
+                deferred.append(choice)
+            } else if history.unheard && !history.isFavorite {
+                fresh.append(choice)
+            } else {
+                familiar.append(choice)
+            }
+        }
+        fresh.sort { $0.score > $1.score }
+        familiar.sort { $0.score > $1.score }
+        deferred.sort { $0.score > $1.score }
+        let ratio = mode == .discovery ? max(0.8, taste.ratio) : taste.ratio
+        var result = [RadioChoice]()
+        var newCount = 0
+        while result.count < count && (!fresh.isEmpty || !familiar.isEmpty) {
+            let target = Int((Double(result.count + 1) * ratio).rounded(.toNearestOrEven))
+            let wantNew = familiar.isEmpty || (!fresh.isEmpty && newCount < target)
+            if wantNew {
+                result.append(RadioChoice.take(from: &fresh, after: result, dj: mode == .dj))
+                newCount += 1
+            } else {
+                result.append(RadioChoice.take(from: &familiar, after: result, dj: mode == .dj))
+            }
+        }
+        result.append(contentsOf: deferred.prefix(count - result.count))
+        return result.map(\.track)
     }
 }
 
@@ -100,6 +142,27 @@ private struct RadioChoice {
         self.score = score
         artist = RecommendationEngine.artistKey(track.artist)
         genre = RecommendationEngine.genreKey(track.genre)
+    }
+
+    static func titleKey(_ track: Track) -> String {
+        track.title.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    static func take(from candidates: inout [RadioChoice], after previous: [RadioChoice], dj: Bool) -> RadioChoice {
+        var best = 0
+        var highest = -Double.infinity
+        for i in candidates.indices.prefix(12) {
+            let next = candidates[i]
+            var value = next.score
+            if let artist = next.artist {
+                let recentCount = previous.suffix(3).filter { $0.artist == artist }.count
+                if recentCount >= 2 { value -= 12 }
+                else if previous.last?.artist == artist { value += dj ? 0.8 : -3.0 }
+            }
+            if dj, let genre = next.genre, genre == previous.last?.genre { value += 3.5 }
+            if value > highest { highest = value; best = i }
+        }
+        return candidates.remove(at: best)
     }
 
     // These are metadata cues only. They do not claim to measure tempo or perform beat matching.

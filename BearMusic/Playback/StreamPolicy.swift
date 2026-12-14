@@ -3,7 +3,7 @@ import Foundation
 /// A retry belongs to a single play request. Getting a few good packets must
 /// not turn an intermittent connection into an infinite reconnect loop.
 struct StreamPolicy {
-    static let timeout: Duration = .seconds(18)
+    static let timeout: Duration = .seconds(10)
     private var attempts = 0
     private(set) var position: Double
     private(set) var duration: Double

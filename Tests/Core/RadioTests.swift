@@ -181,4 +181,123 @@ final class RadioTests: XCTestCase {
         var random = RadioTestRandom(state: 0)
         XCTAssertEqual(library.radio(.dj, count: 1, now: now, using: &random), [edit])
     }
+
+    func testColdStartSeedsRespectSelectedGenresMoodAndFavorites() throws {
+        let library = MusicLibrary()
+        let taste = RadioTaste(genres: ["电子", "爵士", "电子", "   "], freshness: 0.65)
+        XCTAssertEqual(taste.choices, ["电子", "爵士"])
+        XCTAssertEqual(Set(library.radioSeeds(.personal, taste: taste)), Set(taste.choices))
+        XCTAssertEqual(Set(library.radioSeeds(.dj, taste: taste)), ["电子 DJ", "爵士 DJ"])
+        XCTAssertEqual(library.radioSeeds(.discovery, mood: "  露营  ", taste: taste), ["露营"])
+        XCTAssertTrue(library.radioSeeds(.favorites, taste: taste).isEmpty)
+        XCTAssertTrue(library.radioSeeds(.personal, taste: taste, limit: 0).isEmpty)
+        XCTAssertFalse(library.radioSeeds(.personal).isEmpty)
+        let data = try JSONEncoder().encode(taste)
+        XCTAssertEqual(try JSONDecoder().decode(RadioTaste.self, from: data), taste)
+        XCTAssertEqual(RadioTaste(freshness: -3).ratio, 0)
+        XCTAssertEqual(RadioTaste(freshness: 50).ratio, 1)
+        XCTAssertEqual(RadioTaste(freshness: .nan).ratio, 0.5)
+    }
+
+    func testPositiveHistoryCreatesSearchTermsButSkipsAndDislikesDoNot() {
+        let liked = song("A", artist: "禾", genre: "爵士")
+        let skipped = song("B", artist: "风", genre: "民谣")
+        let blocked = song("C", artist: "雪", genre: "摇滚")
+        let demo = song("D", artist: "小熊音乐", genre: "钢琴")
+        var library = MusicLibrary()
+        library.add([liked, skipped, blocked, demo])
+        library.toggleFavorite(liked)
+        library.recordExit(skipped.id, completed: false, listened: 3)
+        library.toggleDislike(blocked)
+        library.toggleFavorite(demo)
+        XCTAssertEqual(library.radioSeeds(.personal), ["禾", "爵士"])
+        XCTAssertEqual(library.radioSeeds(.discovery, limit: 1), ["爵士"])
+        XCTAssertEqual(library.radioSeeds(.personal, taste: RadioTaste(genres: ["古典"], freshness: 1),
+                                          limit: 1), ["古典"])
+    }
+
+    func testMixControlsActualFreshRatioAndSkipsReplaysBeforeUsingFallback() {
+        let known = (1...12).map { song("Known \($0)") }
+        let unheard = (1...12).map { song("New \($0)") }
+        var library = MusicLibrary()
+        library.add(known + Array(unheard.prefix(2)))
+        for track in known { library.toggleFavorite(track) }
+        library.markPlayed(known[0].id, now: now)
+        let knownIDs = Set(known.map(\.id))
+        var random = RadioTestRandom(state: 11)
+        for expected in [0, 2, 5, 8, 10] {
+            let taste = RadioTaste(freshness: Double(expected) / 10)
+            let mix = library.radioMix(.personal, local: library.collection, online: unheard, taste: taste,
+                                       count: 10, now: now, using: &random)
+            XCTAssertEqual(mix.count, 10)
+            XCTAssertEqual(mix.filter { !knownIDs.contains($0.id) }.count, expected)
+            XCTAssertEqual(Set(mix.map(\.id)).count, 10)
+            XCTAssertFalse(mix.contains(known[0]))
+        }
+        let fallback = library.radioMix(.personal, local: known, online: [],
+                                        taste: RadioTaste(freshness: 1), count: 12, now: now, using: &random)
+        XCTAssertEqual(fallback.count, 12)
+        XCTAssertEqual(fallback.last, known[0])
+        XCTAssertEqual(library.tracks.count, known.count + 2)
+    }
+
+    func testMixDeduplicatesAcrossProvidersAndDoesNotReintroduceDislikes() {
+        let local = song("一个夏天", artist: "海")
+        let blocked = song("黑夜", artist: "夜")
+        var hidden = song("黑夜", artist: "夜")
+        hidden.online = OnlineSong(source: "wy", songID: "2")
+        var duplicate = song("一个夏天", artist: "海")
+        duplicate.online = OnlineSong(source: "tx", songID: "3")
+        let other = song("一个夏天", artist: "风")
+        var library = MusicLibrary()
+        library.add([local, blocked])
+        library.toggleDislike(blocked)
+        library.toggleFavorite(local)
+        let mixed = library.radioMix(.personal, local: [local], online: [duplicate, other, hidden])
+        XCTAssertEqual(Set(mixed.map(\.id)), [local.id, other.id])
+        XCTAssertEqual(library.radioMix(.favorites, local: [local], online: [other]), [local])
+    }
+
+    func testTasteOfflineMixAndExplanationAreBasedOnSavedFeedback() {
+        let jazz = song("Evening", artist: "Trio", genre: "Jazz")
+        var remote = song("Waltz", artist: "Other", genre: "Jazz")
+        remote.online = OnlineSong(source: "wy", songID: "47")
+        let singer = song("Violet", artist: "Trio", genre: "Blues")
+        var library = MusicLibrary()
+        library.add([jazz, remote, singer])
+        library.toggleFavorite(jazz)
+        let taste = RadioTaste(genres: ["爵士"])
+        XCTAssertEqual(Set(library.radio(.personal, offlineCache: [], taste: taste).map(\.id)), [jazz.id, singer.id])
+        XCTAssertEqual(library.radioReason(for: jazz, taste: taste, mode: .personal), "你喜欢的歌")
+        XCTAssertEqual(library.radioReason(for: remote, taste: taste, mode: .personal), "符合你选的「爵士」")
+        XCTAssertNotNil(library.radioReason(for: singer, taste: taste, mode: .personal))
+        library.toggleDislike(jazz)
+        XCTAssertNil(library.radioReason(for: singer, taste: taste, mode: .personal))
+        XCTAssertEqual(library.radioReason(for: jazz, taste: taste, mode: .personal), "不再推荐这首歌")
+    }
+
+    func testOfflineLocalRecordingNeverTurnsIntoUncachedOnlineEdition() {
+        var remote = song("回家", artist: "一月")
+        remote.online = OnlineSong(source: "wy", songID: "100")
+        let local = song("回家", artist: "一月")
+        var library = MusicLibrary()
+        library.add([remote, local])
+        XCTAssertEqual(library.radio(.personal, offlineCache: []), [local])
+        XCTAssertEqual(library.radio(.personal, offlineCache: [], taste: RadioTaste(genres: ["民谣"])), [local])
+    }
+
+    func testRecentAndSkippedCandidatesAreUsedOnlyAfterOtherSongsRunOut() {
+        var library = MusicLibrary()
+        let recent = song("最近"), skipped = song("跳过"), untouched = song("待听")
+        library.add([recent, skipped, untouched])
+        library.toggleFavorite(recent)
+        library.markPlayed(recent.id, now: now.addingTimeInterval(-20))
+        library.recordExit(skipped.id, completed: false, listened: 4)
+        library.recordExit(skipped.id, completed: false, listened: 4)
+        var random = RadioTestRandom(state: 99)
+        let mix = library.radioMix(.personal, local: library.collection, online: [],
+                                   taste: RadioTaste(freshness: 0), count: 2, now: now, using: &random)
+        XCTAssertEqual(mix.first, untouched)
+        XCTAssertEqual(mix.count, 2)
+    }
 }

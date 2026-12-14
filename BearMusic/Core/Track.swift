@@ -10,6 +10,9 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
     let addedAt: Date
     var genre: String?
     var online: OnlineSong?
+    /// Verified same-recording catalog ID only. The provider must still
+    /// authorize a fresh stream after an app restart or a quality change.
+    var alternateCloudID: String?
     /// An unplayed suggestion belongs to the active queue, not the listener's library.
     var queueOnly: Bool?
 

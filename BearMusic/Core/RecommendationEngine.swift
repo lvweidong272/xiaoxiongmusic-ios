@@ -38,7 +38,8 @@ enum RecommendationEngine {
         _ tracks: [Track],
         stats: [UUID: ListeningStats],
         excluding currentID: UUID? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        taste: RadioTaste = RadioTaste()
     ) -> [Recommendation] {
         // The currently playing track still contributes to the listener's taste profile.
         var artistScores: [String: Double] = [:]
@@ -59,17 +60,23 @@ enum RecommendationEngine {
             let direct = preference(history)
             // Subtract the candidate's own contribution to avoid counting it twice.
             let others = artistKey(track.artist).map { artistScores[$0, default: 0] - direct } ?? 0
-            let affinity = min(2.5, max(-0.5, others * 0.4))
+            let affinity = min(2.5, max(-2, others * 0.4))
             let related = genreKey(track.genre).map { genreScores[$0, default: 0] - direct } ?? 0
-            let style = min(1.5, max(-0.4, related * 0.25))
+            let style = min(1.5, max(-0.8, related * 0.25))
+            let preferred = taste.genres.isEmpty ? nil : taste.match(track)
             let recency = history.lastPlayedAt.map { date in
                 let elapsed = max(0, now.timeIntervalSince(date))
                 return 18 * max(0, 1 - elapsed / (6 * 3600))
             } ?? 0
-            let score = direct + affinity + style + (history.unheard ? 0.4 : 0) - recency
+            let bias = history.unheard && !history.isFavorite ? 1.0 : -1.0
+            let variety = (taste.ratio - 0.5) * 4 * bias
+            let score = direct + affinity + style + (history.unheard ? 0.4 : 0)
+                + (preferred == nil ? 0 : 4.0) + variety - recency
             let reason: String
             if history.isFavorite {
                 reason = "你喜欢的歌"
+            } else if let preferred {
+                reason = "偏好 · \(preferred)"
             } else if affinity > 0 && affinity >= style && affinity > direct {
                 reason = "来自你常听的歌手"
             } else if style > 0 && style > direct {
@@ -89,7 +96,7 @@ enum RecommendationEngine {
         }
     }
 
-    private static func preference(_ history: ListeningStats) -> Double {
+    static func preference(_ history: ListeningStats) -> Double {
         if history.isDisliked { return -3 }
         // Diminishing returns keep long-running favourites from dominating forever.
         let finished = Double(max(0, history.completions))

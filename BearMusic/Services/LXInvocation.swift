@@ -27,14 +27,19 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var action: String?
     private var result: CheckedContinuation<LXOutput, Error>?
     private var timer: Task<Void, Never>?
+    private var startup: Task<Void, Never>?
+    private var retriedHost = false
+    private let launch: (@MainActor (WKWebView, URL?) -> Void)?
     private var validation: Task<Void, Never>?
     private var requests: [Int: Task<Void, Never>] = [:]
     private var requestCount = 0
     private var phase = "starting"
 
-    init(timeout: Duration, transport: LXTransport) {
+    init(timeout: Duration, transport: LXTransport,
+         launch: (@MainActor (WKWebView, URL?) -> Void)? = nil) {
         self.timeout = timeout
         self.transport = transport
+        self.launch = launch
     }
 
     func run(_ definition: LXDefinition, request: [String: Any]?) async throws -> LXOutput {
@@ -49,18 +54,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                     do { try await Task.sleep(for: timeout) } catch { return }
                     self?.finish(.failure(LXError.timeout))
                 }
-                let config = WKWebViewConfiguration()
-                config.websiteDataStore = .nonPersistent()
-                // This web view has no window. Suspending a detached page also
-                // suspends the worker that must respond to the native caller.
-                config.preferences.inactiveSchedulingPolicy = .none
-                config.preferences.javaScriptCanOpenWindowsAutomatically = false
-                config.userContentController.add(self, name: "lxEvent")
-                let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
-                webView = page
-                page.navigationDelegate = self
-                phase = "loading host"
-                page.loadHTMLString(LXJavaScript.html, baseURL: origin)
+                loadHost()
             }
         } onCancel: {
             Task { @MainActor in self.cancel() }
@@ -71,32 +65,65 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         finish(.failure(CancellationError()))
     }
 
+    private func loadHost() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.inactiveSchedulingPolicy = .none
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.userContentController.add(self, name: "lxEvent")
+        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        webView = page
+        page.navigationDelegate = self
+        phase = "loading host"
+        // Recreate a stalled, empty WebKit host once, inside the original deadline.
+        // Never replay an executed worker or issue a duplicate script request.
+        if !retriedHost {
+            startup = Task { [weak self, weak page, timeout] in
+                do { try await Task.sleep(for: min(.seconds(5), timeout / 3)) } catch { return }
+                guard let self, let page, self.webView === page, !self.payload.isEmpty else { return }
+                self.retryHostOrFail()
+            }
+        }
+        if let launch { launch(page, origin) }
+        else { page.loadHTMLString(LXJavaScript.html, baseURL: origin) }
+    }
+
+    private func retryHostOrFail() {
+        guard result != nil else { return }
+        guard !retriedHost, !payload.isEmpty else { finish(.failure(LXError.failed)); return }
+        retriedHost = true
+        releaseHost()
+        loadHost()
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         let url = navigationAction.request.url
-        return !payload.isEmpty && (url == origin || url?.absoluteString == "about:blank") ? .allow : .cancel
+        return self.webView === webView && !payload.isEmpty &&
+            (url == origin || url?.absoluteString == "about:blank") ? .allow : .cancel
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !payload.isEmpty, result != nil else { return }
+        guard self.webView === webView, !payload.isEmpty, result != nil else { return }
+        startup?.cancel()
         phase = "starting worker"
         evaluate(LXJavaScript.host, arguments: ["workerCode": LXJavaScript.worker, "payload": payload])
         payload = [:]
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(.failure(LXError.failed))
+        if self.webView === webView { retryHostOrFail() }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        finish(.failure(LXError.failed))
+        if self.webView === webView { retryHostOrFail() }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        finish(.failure(LXError.failed))
+        if self.webView === webView { retryHostOrFail() }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard result != nil, validation == nil, message.frameInfo.isMainFrame else { return }
+        guard result != nil, validation == nil, message.frameInfo.isMainFrame, message.webView === webView else { return }
         guard let body = message.body as? String, body.utf8.count <= 1_100_000,
               let event = try? JSONDecoder().decode(Event.self, from: Data(body.utf8)) else {
             finish(.failure(LXError.failed))
@@ -166,11 +193,17 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         validation?.cancel()
         for request in requests.values { request.cancel() }
         requests.removeAll()
+        releaseHost()
+        result.resume(with: outcome)
+    }
+
+    private func releaseHost() {
+        startup?.cancel()
+        startup = nil
         webView?.navigationDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "lxEvent")
         webView?.stopLoading()
-        webView?.evaluateJavaScript("window.stopLX?.()", completionHandler: nil)
+        if payload.isEmpty { webView?.evaluateJavaScript("window.stopLX?.()", completionHandler: nil) }
         webView = nil
-        result.resume(with: outcome)
     }
 }

@@ -21,7 +21,7 @@ let package = Package(
             dependencies: ["BearCore"],
             path: "Tests",
             exclude: [
-                "PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift",
+                "PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift", "DownloadTests.swift", "LyricsLookupTests.swift",
                 "AudioCacheTests.swift", "MetadataTests.swift", "LXIntegrationTests.swift", "OnlineIntegrationTests.swift"
             ],
             sources: ["Core", "WaveformTests.swift", "StreamTests.swift"]

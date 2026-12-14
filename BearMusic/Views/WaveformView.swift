@@ -24,48 +24,57 @@ struct WaveformView: View {
     @Binding var preview: Double?
     let seek: (Double) -> Void
     @GestureState private var touching = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var canSeek: Bool { duration.isFinite && duration > 0 }
 
     private var fraction: CGFloat {
-        guard duration > 0 else { return 0 }
-        return min(1, max(0, CGFloat((preview ?? time) / duration)))
+        let point = preview ?? time
+        guard canSeek, point.isFinite else { return 0 }
+        return min(1, max(0, CGFloat(point / duration)))
     }
 
     var body: some View {
         VStack(spacing: 4) {
             GeometryReader { geo in
-                Canvas { context, size in
-                    guard size.width > 0, size.height > 0 else { return }
-                    let path = bars(in: size)
-                    let progress = size.width * fraction
-                    let colors = Gradient(colors: [.polarMint, .cyan, .auroraLilac, .berry])
-                    let ink = GraphicsContext.Shading.linearGradient(
-                        colors, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)
-                    )
-                    context.fill(path, with: ink, style: FillStyle())
-                    if fraction < 1 {
-                        var future = context
-                        future.clip(to: Path(CGRect(x: progress, y: 0, width: size.width - progress, height: size.height)))
-                        future.fill(path, with: .color(.midnight.opacity(0.36)))
+                let width = geo.size.width
+                let progress = width * fraction
+                let path = bars(in: geo.size)
+                let ink = LinearGradient(colors: [.polarMint, .cyan, .auroraLilac, .berry],
+                                         startPoint: .leading, endPoint: .trailing)
+                ZStack(alignment: .leading) {
+                    path.fill(ink).opacity(0.47)
+                    path.fill(ink)
+                        .mask(alignment: .leading) {
+                            Rectangle().frame(width: progress)
+                        }
+                        .shadow(color: .polarMint.opacity(0.45), radius: 4)
+                    if canSeek {
+                        Capsule()
+                            .fill(Color.white)
+                            .frame(width: touching ? 3 : 2, height: max(2, geo.size.height - 3))
+                            .shadow(color: .polarMint.opacity(0.85), radius: touching ? 7 : 3)
+                            .overlay(alignment: .top) {
+                                Circle().fill(Color.white).frame(width: 7, height: 7)
+                                    .opacity(touching ? 1 : 0)
+                            }
+                            .offset(x: max(0, min(width - 3, progress - 1)))
                     }
-                    var glow = context
-                    glow.clip(to: Path(CGRect(x: 0, y: 0, width: progress, height: size.height)))
-                    glow.addFilter(.blur(radius: 5))
-                    glow.opacity = 0.55
-                    glow.fill(path, with: ink)
-                    let pointer = CGRect(x: max(0, min(size.width - 2, progress - 1)), y: 1,
-                                         width: 2, height: size.height - 2)
-                    context.fill(Path(roundedRect: pointer, cornerRadius: 1), with: .color(.white))
                 }
+                .frame(width: width, height: geo.size.height, alignment: .leading)
+                .animation(reduceMotion || touching ? nil : .linear(duration: 0.17), value: fraction)
                 .contentShape(Rectangle())
+                .allowsHitTesting(canSeek)
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                     .updating($touching) { _, state, _ in state = true }
                     .onChanged { value in
+                        guard canSeek else { return }
                         preview = seconds(at: value.location.x, width: geo.size.width)
                     }
                     .onEnded { value in
                         let time = seconds(at: value.location.x, width: geo.size.width)
                         preview = nil
-                        seek(time)
+                        if canSeek { seek(time) }
                     })
             }
             .frame(minHeight: 44)
@@ -74,18 +83,21 @@ struct WaveformView: View {
                     .foregroundStyle(preview == nil ? Color.white.opacity(0.72) : .polarMint)
                 Spacer()
                 if preview != nil {
-                    Text("松开跳转").foregroundStyle(Color.polarMint)
+                    Label("松开跳转", systemImage: "hand.draw")
+                        .foregroundStyle(Color.polarMint)
                 }
                 Spacer()
-                Text(TimeLabel.text(duration)).foregroundStyle(.white.opacity(0.64))
+                Text(canSeek ? TimeLabel.text(duration) : "–:––").foregroundStyle(.white.opacity(0.64))
             }
             .font(.system(.caption, design: .rounded, weight: .medium).monospacedDigit())
         }
         .onChange(of: touching) { _, active in if !active { preview = nil } }
+        .onDisappear { preview = nil }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(TimeLabel.text(time))，共 \(TimeLabel.text(duration))")
         .accessibilityAdjustableAction { direction in
+            guard canSeek else { return }
             switch direction {
             case .increment: seek(min(duration, time + 5))
             case .decrement: seek(max(0, time - 5))
@@ -95,7 +107,7 @@ struct WaveformView: View {
     }
 
     private func seconds(at x: CGFloat, width: CGFloat) -> Double {
-        guard width > 0 else { return 0 }
+        guard width > 0, x.isFinite, canSeek else { return 0 }
         return min(1, max(0, Double(x / width))) * duration
     }
 
@@ -112,7 +124,8 @@ struct WaveformView: View {
         for i in 0..<count {
             let start = i * samples.count / count
             let end = (i + 1) * samples.count / count
-            let peak = CGFloat(samples[start..<end].max() ?? 0)
+            let value = CGFloat(samples[start..<end].max() ?? 0)
+            let peak = value.isFinite ? min(1, max(0, value)) : 0
             let height = max(2, (size.height - 6) * peak)
             let bounds = CGRect(x: (CGFloat(i) + 0.5) * step - width / 2,
                                 y: (size.height - height) / 2, width: width, height: height)

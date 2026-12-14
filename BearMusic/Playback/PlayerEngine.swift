@@ -52,6 +52,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     var onEnded: (() -> Void)?
     var onPlaybackChange: ((Bool) -> Void)?
     var onStreamFailure: ((Track, URL, Double) -> Void)?
+    var onFileFailure: ((Track, URL, Double) -> Void)?
     var onFeedback: ((Track, Bool, Bool) -> Void)?
     var feedbackState: ((Track) -> (liked: Bool, disliked: Bool))?
 
@@ -165,7 +166,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             player.currentTime = elapsed
             // The user can scrub back while an EOF callback is already queued.
             if isPlaying && !player.isPlaying && !player.play() {
-                fail("无法继续播放这首歌曲，请重试。")
+                failFile("无法继续播放这首歌曲，请重试。")
                 return
             }
         }
@@ -264,7 +265,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         item.player = audio?.player
         if item === active {
             guard let player = item.player else {
-                fail("无法打开音频，请检查文件是否存在、损坏或格式不受支持。")
+                failFile("无法打开这首歌的本地文件，可能已移除或损坏。")
                 return
             }
             install(player)
@@ -355,7 +356,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         if elapsed >= duration { elapsed = 0 }
         player.currentTime = elapsed
         guard player.play() else {
-            fail("无法播放这首歌曲，请重试。")
+            failFile("无法播放这首歌曲，请重试。")
             return
         }
         controls.connect(to: self)
@@ -367,7 +368,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     private func finish(_ player: AVAudioPlayer, successfully: Bool) {
         guard player === active?.player, wantsPlayback, isPlaying, !player.isPlaying else { return }
         guard successfully else {
-            fail("音频播放意外中止，请检查文件。")
+            failFile("音频播放意外中止，请检查文件。")
             return
         }
         completePlayback()
@@ -382,6 +383,20 @@ final class PlayerEngine: NSObject, ObservableObject {
         onEnded?()
         // A synchronous queue advance can reuse the active audio session.
         if !wantsPlayback { deactivateSession() }
+    }
+
+    // Only a failed file/decoder may advance the queue. Pausing, a rejected
+    // audio session and a cold launch in the paused state must leave it alone.
+    private func failFile(_ message: String) {
+        let requested = wantsPlayback
+        let item = active
+        fail(message)
+        guard requested, let item, let track = current, item.url.isFileURL else { return }
+        let position = elapsed
+        Task { @MainActor [weak self] in
+            guard let self, self.active === item, self.errorMessage != nil else { return }
+            self.onFileFailure?(track, item.url, position)
+        }
     }
 
     private func fail(_ message: String) {
@@ -526,7 +541,7 @@ extension PlayerEngine: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         Task { @MainActor [weak self, weak player] in
             guard let self, let player, player === self.active?.player else { return }
-            self.fail("音频解码失败，请检查文件。")
+            self.failFile("音频解码失败，请检查文件。")
         }
     }
 }

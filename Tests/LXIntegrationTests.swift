@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 import XCTest
 @testable import BearMusic
 
@@ -52,6 +53,22 @@ final class LXIntegrationTests: XCTestCase {
         item.online = OnlineSong(source: "kw", songID: "42", url: "private-marker",
                                  extra: ["albumID": "88", "other": "private-marker"])
         return item
+    }
+
+    @MainActor
+    func testStalledEmptyHostRestartsBeforeSendingTheSameQualityRequest() async throws {
+        var launches = 0
+        let invocation = LXInvocation(timeout: .seconds(15), transport: Self.transport) { page, origin in
+            launches += 1
+            if launches == 2 { page.loadHTMLString(LXJavaScript.html, baseURL: origin) }
+        }
+        var definition = try LXDefinition(script: Self.sample)
+        definition.sources = ["kw": ["320k", "128k"]]
+        let input = try definition.request(for: track, quality: "320k")
+        let output = try await invocation.run(definition, request: input)
+        guard case .audio(let url) = output else { return XCTFail("Quality request was dropped") }
+        XCTAssertEqual(url.absoluteString, "https://audio.example.test/42.mp3")
+        XCTAssertEqual(launches, 2)
     }
 
     @MainActor

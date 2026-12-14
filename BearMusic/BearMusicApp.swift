@@ -7,7 +7,7 @@ struct BearMusicApp: App {
 
     var body: some Scene {
         WindowGroup {
-            PlayerScreen(player: store.player)
+            AppNavigation()
                 .environmentObject(store)
                 .preferredColorScheme(.dark)
                 .tint(.polarMint)

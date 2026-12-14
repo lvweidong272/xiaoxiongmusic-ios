@@ -3,6 +3,48 @@ import XCTest
 @testable import BearMusic
 
 final class PlaybackIntegrationTests: XCTestCase {
+    func testCoverTapSwipeDirectionAndCancelledDrag() {
+        func outcome(_ x: CGFloat, _ y: CGFloat, projected: CGSize? = nil) -> CoverTravel.Outcome {
+            var travel = CoverTravel()
+            let distance = CGSize(width: x, height: y)
+            travel.record(distance)
+            return travel.outcome(projected: projected ?? distance, side: 360)
+        }
+        XCTAssertEqual(outcome(1, 3), .lyrics)
+        XCTAssertEqual(outcome(-90, 4), .lyrics)
+        XCTAssertEqual(outcome(0, -100), .change(.next))
+        XCTAssertEqual(outcome(0, 100), .change(.previous))
+        XCTAssertEqual(outcome(0, 28, projected: CGSize(width: 2, height: 185)), .change(.previous))
+        XCTAssertEqual(outcome(90, 95), .ignore)
+        XCTAssertEqual(outcome(92, 0), .ignore)
+        var cancelled = CoverTravel()
+        cancelled.record(CGSize(width: 1, height: 94))
+        cancelled.record(.zero)
+        XCTAssertEqual(cancelled.outcome(projected: .zero, side: 360), .ignore)
+    }
+
+    @MainActor
+    func testOnlyAnActiveFailedFileInvokesRecovery() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        let track = Track(title: "Absent", artist: "", album: "", filename: "absent", duration: 180)
+        let engine = PlayerEngine()
+        defer { engine.stop() }
+        var failures = [UUID]()
+        engine.onFileFailure = { item, source, time in
+            failures.append(item.id)
+            XCTAssertEqual(url, source)
+            XCTAssertEqual(time, 21, accuracy: 0.01)
+        }
+        engine.play(track, url: url, autoplay: false)
+        try await waitForOpen(engine)
+        XCTAssertNotNil(engine.errorMessage)
+        XCTAssertTrue(failures.isEmpty)
+        engine.play(track, url: url, startAt: 21)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while failures.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(failures, [track.id])
+    }
+
     private func writeFixture(at url: URL) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_000))

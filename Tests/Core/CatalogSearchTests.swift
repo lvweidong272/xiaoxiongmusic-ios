@@ -41,6 +41,18 @@ final class CatalogSearchTests: XCTestCase {
         XCTAssertEqual(PlaybackCheckBatch.next(in: direct, direct: ["wy"], checked: [], limited: false).count, 8)
     }
 
+    func testFirstSearchChecksDistinctFullOffersInsteadOfRestrictedHits() throws {
+        let url = try XCTUnwrap(URL(string: "https://m801.music.126.net/sample.mp3"))
+        let offers: [String: CloudAudio] = ["1": .restricted, "2": .available(url, .exhigh),
+                                           "3": .available(url, .standard)]
+        let hits = [searchHit("wy", 1), searchHit("kg", 2), searchHit("wy", 2), searchHit("wy", 3)]
+        let first = PlaybackCheckBatch.suggested(in: hits, offers: offers, direct: ["wy"], checked: [], limited: true)
+        XCTAssertEqual(first.compactMap { $0.online?.key }, ["kg:2", "wy:3"])
+        let next = PlaybackCheckBatch.suggested(in: hits, offers: offers, direct: ["wy"],
+                                                checked: ["kg:2", "wy:3"], limited: true)
+        XCTAssertEqual(next.compactMap { $0.online?.key }, ["wy:2"])
+    }
+
     private func parse(_ json: String, source: String) throws -> [Track] {
         try CatalogSearch.decode(Data(json.utf8), source: source).tracks
     }

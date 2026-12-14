@@ -8,6 +8,7 @@ enum CatalogSearch {
     private typealias Object = [String: Any]
     private static let pageSize = 20
     private static let cursors = SearchCursors()
+    private static let requests = CatalogRequests()
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -20,7 +21,7 @@ enum CatalogSearch {
     }()
 
     enum Failure: LocalizedError {
-        case unsupported, invalidQuery, unavailable, malformed, expiredPage
+        case unsupported, invalidQuery, unavailable, malformed, expiredPage, rateLimited
 
         var errorDescription: String? {
             switch self {
@@ -29,6 +30,7 @@ enum CatalogSearch {
             case .unavailable: return "该来源暂时无法提供公开搜索，请切换来源。"
             case .malformed: return "该来源的搜索结果暂时无法读取。"
             case .expiredPage: return "请从第一页重新搜索。"
+            case .rateLimited: return "这条线路暂时限制搜索频率，请稍后再试。"
             }
         }
     }
@@ -44,15 +46,34 @@ enum CatalogSearch {
             cursor = next
         }
         let request = try makeRequest(term, source: source, page: page, cursor: cursor)
-        let (data, response) = try await session.data(for: request)
-        try Task.checkCancellation()
-        guard let response = response as? HTTPURLResponse,
-              (200...299).contains(response.statusCode), response.url?.scheme == "https" else {
-            throw Failure.unavailable
-        }
-        let result = try decode(data, source: source)
-        if source == "qs" { await cursors.save(result.next, for: term, page: page + 1) }
+        let result = try await fetchPage(request, source: source)
+        if source == "qs" { await cursors.save(result.cursor, for: term, page: page + 1) }
         return result.tracks
+    }
+
+    static func isLimited(_ source: String) async -> Bool { await requests.limited(source) }
+    static func clearCache() async { await requests.clear() }
+
+    static func lyricPage(_ url: URL, source: String) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("BearMusic/0.3", forHTTPHeaderField: "User-Agent")
+        return try await fetchPage(request, source: source).data
+    }
+
+    private static func fetchPage(_ request: URLRequest, source: String) async throws -> CatalogRequests.Page {
+        guard let url = request.url else { throw Failure.invalidQuery }
+        return try await requests.load(url, source: source) {
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let response = response as? HTTPURLResponse, response.url?.scheme == "https" else {
+                throw Failure.unavailable
+            }
+            if response.statusCode == 429 { throw Failure.rateLimited }
+            guard (200...299).contains(response.statusCode) else { throw Failure.unavailable }
+            let result = try decode(data, source: source)
+            return CatalogRequests.Page(data: data, tracks: result.tracks, cursor: result.next)
+        }
     }
 
     /// The search response may include an album ID with no image. Resolve one
@@ -122,13 +143,13 @@ enum CatalogSearch {
             throw Failure.unsupported
         }
         guard var components = URLComponents(string: endpoint) else { throw Failure.unsupported }
-        components.queryItems = parameters.map { URLQueryItem(name: $0.key, value: $0.value) }
+        components.queryItems = parameters.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         // Form-style servers interpret a literal plus as whitespace.
         components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = components.url else { throw Failure.invalidQuery }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("BearMusic/0.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("BearMusic/0.3", forHTTPHeaderField: "User-Agent")
         return request
     }
 
@@ -147,6 +168,7 @@ enum CatalogSearch {
             guard text(root["status"]) == "1" else { throw Failure.unavailable }
             rows = payload["lists"]
         case "wy":
+            if ["405", "429"].contains(text(root["code"])) { throw Failure.rateLimited }
             guard text(root["code"]) == "200" else { throw Failure.unavailable }
             let result = object(root["result"])
             rows = result["songs"] ?? (text(result["songCount"]) == "0" ? [] : nil)

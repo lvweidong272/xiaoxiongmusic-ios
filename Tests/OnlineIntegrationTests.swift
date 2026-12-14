@@ -59,6 +59,36 @@ final class OnlineIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testRememberedRecordingSkipsRepeatCatalogSearchButRequiresNewStreamPermission() async throws {
+        var config = SourceConfig()
+        config.cacheMB = 0
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let media = try XCTUnwrap(URL(string: "https://cdn.example.org/fresh.mp3"))
+        var selected = song("kg", id: "source-id")
+        let first = try await PlaybackResolver.find(selected, config: config, lx: lx, constrained: false,
+            offline: false, pool: [song("wy", id: "9537")], cloud: { id, _ in
+                XCTAssertEqual(id, "9537")
+                return .available(media, .exhigh)
+            }) { $0 }
+        selected.alternateCloudID = try XCTUnwrap(first.cloudID)
+        let data = try JSONEncoder().encode(selected)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("fresh.mp3"))
+        let restored = try JSONDecoder().decode(Track.self, from: data)
+        var unrelated = song("wy", id: "9538")
+        unrelated.title = "Another recording"
+        do {
+            _ = try await PlaybackResolver.find(restored, config: config, lx: lx, constrained: true,
+                offline: false, pool: [unrelated], limitLookup: true,
+                cloud: { id, standard in
+                    XCTAssertEqual(id, "9537")
+                    XCTAssertTrue(standard)
+                    return .restricted
+                }) { url in XCTFail("A restricted recording must stop before probing"); return url }
+            XCTFail("Access to an earlier stream is not transferable")
+        } catch PlaybackResolver.Failure.restricted {}
+    }
+
+    @MainActor
     func testAllPriorityCatalogsCanUseTheSameVerifiedRecordingButNotAnotherEdition() async throws {
         var config = SourceConfig()
         config.cacheMB = 0
@@ -68,7 +98,8 @@ final class OnlineIntegrationTests: XCTestCase {
         let audio = try XCTUnwrap(URL(string: "https://cdn.example.org/song.mp3"))
         for id in ["kw", "kg", "wy", "tx", "qs"] {
             let result = try await PlaybackResolver.find(song(id), config: config, lx: lx,
-                constrained: false, offline: false, pool: [alternate], limitLookup: true) { url in
+                constrained: false, offline: false, pool: [alternate], limitLookup: true,
+                cloud: { _, _ in .unknown }) { url in
                     XCTAssertEqual(url.scheme, "https")
                     XCTAssertEqual(url.host, "music.163.com")
                     XCTAssertEqual(url.query, id == "wy" ? "id=42.mp3" : "id=321.mp3")
@@ -89,6 +120,70 @@ final class OnlineIntegrationTests: XCTestCase {
                 }
             XCTFail("No exact recording should be available")
         } catch PlaybackResolver.Failure.access { }
+    }
+
+    @MainActor
+    func testGatewayFailoverUsesTheMatchingRecordingAndKeepsOriginalQuality() async throws {
+        var config = SourceConfig()
+        config.lines = config.lines.filter { ["kw", "tx", "kg"].contains($0.id) }
+        config.cacheMB = 0
+        config.audioEndpoint = "https://service.example.org/resolve"
+        let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.org") }, send: { request in
+            let fields = try JSONDecoder().decode(AudioEndpoint.Request.self, from: XCTUnwrap(request.httpBody))
+            if fields.source == "kw" {
+                return LXResponse(statusCode: 200, headers: [:], body: #"{"code":"UNAVAILABLE"}"#)
+            }
+            XCTAssertEqual(fields.source, "tx")
+            XCTAssertEqual(fields.rid, "321")
+            XCTAssertEqual(fields.level, "exhigh")
+            return LXResponse(statusCode: 200, headers: [:],
+                              body: #"{"code":0,"data":{"url":"https://media.example.org/321.mp3","level":"exhigh"}}"#)
+        })
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        var wrong = song("kg")
+        wrong.duration = 60
+        let result = try await PlaybackResolver.find(song("kw"), config: config, lx: lx,
+            constrained: false, offline: false, pool: [wrong, song("tx", id: "321")], limitLookup: true,
+            endpointTransport: transport) { $0 }
+        XCTAssertEqual(result.source, "tx")
+        XCTAssertEqual(result.quality, "exhigh")
+    }
+
+    @MainActor
+    func testFailedStreamPrefersAnotherLineWithoutReopeningTheBadURL() async throws {
+        let old = try XCTUnwrap(URL(string: "https://m801.music.126.net/old.mp3"))
+        let fresh = try XCTUnwrap(URL(string: "https://m701.music.126.net/new.mp3"))
+        var recovery = PlaybackRecovery()
+        XCTAssertTrue(recovery.reject(url: old, source: "kw"))
+        var config = SourceConfig()
+        config.cacheMB = 0
+        config.audioEndpoint = "https://service.example.org/resolve"
+        let transport = LXTransport(isPublicHost: { _ in true }, send: { request in
+            let fields = try JSONDecoder().decode(AudioEndpoint.Request.self, from: XCTUnwrap(request.httpBody))
+            XCTAssertEqual(fields.source, "wy")
+            return LXResponse(statusCode: 200, headers: [:], body: #"{"code":"UNAVAILABLE"}"#)
+        })
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let result = try await PlaybackResolver.find(song("kw"), config: config, lx: lx, constrained: true,
+            offline: false, pool: [song("wy", id: "123")], failures: recovery,
+            endpointTransport: transport, cloud: { id, standard in
+                XCTAssertTrue(standard)
+                XCTAssertEqual(id, "123")
+                return .available(fresh, .standard)
+            }) { url in XCTAssertNotEqual(url, old); return url }
+        XCTAssertEqual(result.url, fresh)
+    }
+
+    @MainActor
+    func testExplicitRestrictionDoesNotProbeLegacyLink() async throws {
+        var config = SourceConfig()
+        config.cacheMB = 0
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        do {
+            _ = try await PlaybackResolver.find(song("wy"), config: config, lx: lx, constrained: false,
+                offline: false, cloud: { _, _ in .restricted }) { _ in XCTFail("Restricted recording"); return nil }
+            XCTFail("Preview-only tracks should be rejected")
+        } catch PlaybackResolver.Failure.restricted { }
     }
 
     @MainActor
