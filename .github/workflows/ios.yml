@@ -28,7 +28,7 @@ jobs:
 
       - name: Run simulator tests and package the iPhone build
         env:
-          CARPLAY: ${{ inputs.carplay && '1' || '0' }}
+          CARPLAY: ${{ (inputs.carplay || startsWith(github.ref, 'refs/tags/ios-build-carplay-')) && '1' || '0' }}
           CAPTURE_PREVIEW: ${{ startsWith(github.ref, 'refs/tags/ios-build-preview-') && '1' || '0' }}
         shell: bash
         run: |
@@ -52,7 +52,7 @@ jobs:
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ inputs.carplay && 'build/BearMusic-CarPlay-unsigned.ipa' || 'build/BearMusic-unsigned.ipa' }}
+          path: ${{ (inputs.carplay || startsWith(github.ref, 'refs/tags/ios-build-carplay-')) && 'build/BearMusic-CarPlay-unsigned.ipa' || 'build/BearMusic-unsigned.ipa' }}
           archive: false
           if-no-files-found: error
           retention-days: 7

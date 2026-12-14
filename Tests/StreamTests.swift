@@ -6,6 +6,20 @@ import XCTest
 #endif
 
 final class StreamTests: XCTestCase {
+    func testPreloadRespectsPathChangesAndOfflineQueues() {
+        for offline in [true, false] {
+            for limited in [true, false] {
+                for cachedOnly in [true, false] {
+                    XCTAssertTrue(StreamPolicy.permitsPreload(cached: true, offline: offline,
+                                                               limited: limited, cachedOnly: cachedOnly))
+                    XCTAssertEqual(StreamPolicy.permitsPreload(cached: false, offline: offline,
+                                                                limited: limited, cachedOnly: cachedOnly),
+                                   !offline && !limited && !cachedOnly)
+                }
+            }
+        }
+    }
+
     func testCDNRedirectPreservesEscapesAndUpgradesBeforeNetworkRequest() throws {
         let base = try XCTUnwrap(URL(string: "https://music.example.org/play?id=88"))
         XCTAssertEqual(StreamPolicy.secureRedirect("http://media.example.org:80/a%2Fb.mp3?p=1%2B2", from: base)?.absoluteString,

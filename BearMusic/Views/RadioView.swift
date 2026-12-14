@@ -288,7 +288,8 @@ private struct RadioPicks: View {
 
     var body: some View {
         let library = store.library
-        let ranked = RecommendationEngine.rank(library.tracks, stats: library.stats, excluding: library.current?.id)
+        let ranked = RecommendationEngine.rank(library.collection, stats: library.stats, excluding: library.current?.id)
+            .filter { !store.connection.offline || $0.track.online == nil || store.cachedIDs.contains($0.id) }
         let picks = Array(ranked.prefix(6))
         if !picks.isEmpty {
             VStack(alignment: .leading, spacing: 13) {

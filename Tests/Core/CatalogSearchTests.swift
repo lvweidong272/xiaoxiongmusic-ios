@@ -7,6 +7,40 @@ import XCTest
 #endif
 
 final class CatalogSearchTests: XCTestCase {
+    private func searchHit(_ source: String, _ id: Int) -> Track {
+        var track = Track(title: "Song \(id)", artist: "Artist", album: "", filename: "", duration: 160)
+        track.online = OnlineSong(source: source, songID: String(id))
+        return track
+    }
+
+    func testPlayableBatchesReachEveryCatalogWithoutRepeatingTheDirectOne() {
+        let ids = ["wy", "kw", "kg", "tx", "qs"]
+        let results = (0..<5).flatMap { index in ids.map { searchHit($0, index) } }
+        var checked = Set<String>()
+        for iteration in 0..<5 {
+            let round = PlaybackCheckBatch.next(in: results, direct: ["wy"], checked: checked, limited: false)
+            let keys = round.compactMap { $0.online?.key }
+            if iteration == 0 {
+                XCTAssertEqual(round.count, 8)
+                XCTAssertEqual(Set(round.compactMap { $0.online?.source }), Set(ids))
+            }
+            XCTAssertTrue(checked.isDisjoint(with: keys))
+            checked.formUnion(keys)
+        }
+        XCTAssertEqual(checked.count, 25)
+        XCTAssertTrue(PlaybackCheckBatch.next(in: results, direct: ["wy"], checked: checked, limited: false).isEmpty)
+    }
+
+    func testPlayableChecksRespectLimitedNetworksAndDuplicateResults() {
+        let matches = (0..<10).map { searchHit("kw", $0) }
+        let direct = (0..<10).map { searchHit("wy", $0) }
+        let entries = [searchHit("kw", 0)] + matches + direct
+        let small = PlaybackCheckBatch.next(in: entries, direct: ["wy"], checked: [], limited: true)
+        XCTAssertEqual(small.compactMap { $0.online?.key }, ["kw:0", "kw:1", "wy:0", "wy:1"])
+        XCTAssertEqual(PlaybackCheckBatch.next(in: matches, direct: ["wy"], checked: [], limited: true).count, 2)
+        XCTAssertEqual(PlaybackCheckBatch.next(in: direct, direct: ["wy"], checked: [], limited: false).count, 8)
+    }
+
     private func parse(_ json: String, source: String) throws -> [Track] {
         try CatalogSearch.decode(Data(json.utf8), source: source).tracks
     }

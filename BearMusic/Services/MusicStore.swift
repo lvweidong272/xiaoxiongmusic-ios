@@ -88,6 +88,7 @@ final class MusicStore: ObservableObject {
             .dropFirst().receive(on: DispatchQueue.main).sink { [weak self] offline, limited, mobile in
                 guard let self else { return }
                 if offline || limited || mobile { self.cachingTask?.cancel() }
+                if offline || limited, self.prefetched?.audio.cached != true { self.invalidatePreload() }
                 if !offline && self.waitingForConnection {
                     self.waitingForConnection = false
                     self.activate()
@@ -133,7 +134,7 @@ final class MusicStore: ObservableObject {
         return ordered
     }
 
-    func playOnline(_ track: Track, in tracks: [Track]) {
+    func playOnline(_ track: Track, in tracks: [Track], verifiedKeys: Set<String> = []) {
         catalogMatches = Array(tracks.prefix(120))
         // Keep search browsing out of the library. Queue a short sequence of
         // distinct recordings starting at the chosen item, favoring direct routes.
@@ -141,7 +142,8 @@ final class MusicStore: ObservableObject {
         let ordered = Array(tracks.dropFirst(start)) + Array(tracks.prefix(start))
         var candidates = [track]
         for candidate in ordered {
-            guard let song = candidate.online, song.source == "wy" || lx.sources[song.source] != nil ||
+            guard let song = candidate.online, verifiedKeys.contains(song.key) ||
+                  song.source == "wy" || lx.sources[song.source] != nil ||
                   settings.endpointSources.contains(song.source) ||
                   song.source == track.online?.source else { continue }
             if candidates.contains(where: { $0.online?.key == song.key || SongMatch.sameRecording($0, candidate) }) { continue }
@@ -300,7 +302,9 @@ final class MusicStore: ObservableObject {
             playbackLabel = "本地"
             updatePreload()
         } else if let ready = prefetched, ready.id == track.id, ready.expires > Date(),
-                  ready.audio.url != badURL, autoplay, !cachedQueue || ready.audio.cached,
+                  ready.audio.url != badURL, autoplay,
+                  StreamPolicy.permitsPreload(cached: ready.audio.cached, offline: connection.offline,
+                                              limited: conserveData, cachedOnly: cachedQueue),
                   !ready.audio.cached || FileManager.default.fileExists(atPath: ready.audio.url.path) {
             prefetched = nil
             begin(track, audio: ready.audio)
@@ -405,7 +409,9 @@ final class MusicStore: ObservableObject {
             invalidatePreload()
             return
         }
-        if let prefetched, prefetched.id == track.id, prefetched.expires > Date() { return }
+        if let prefetched, prefetched.id == track.id, prefetched.expires > Date(),
+           StreamPolicy.permitsPreload(cached: prefetched.audio.cached, offline: connection.offline,
+                                       limited: conserveData, cachedOnly: cachedQueue) { return }
         preloadTask?.cancel()
         prefetched = nil
         if track.online == nil {
@@ -413,15 +419,19 @@ final class MusicStore: ObservableObject {
             return
         }
         player.cancelPreload()
-        guard player.wantsPlayback, !conserveData else { return }
+        guard player.wantsPlayback else { return }
+        let filesOnly = connection.offline || cachedQueue || conserveData
+        if filesOnly && !cachedIDs.contains(track.id) { return }
         preloadTask = Task { [weak self] in
             // Current-track buffering always wins. Give it a head start.
             try? await Task.sleep(for: .seconds(3))
             guard let self, !Task.isCancelled, self.player.isPlaying,
                   let audio = try? await PlaybackResolver.find(track, config: self.settings, lx: self.lx,
-                        constrained: self.conserveData, offline: self.connection.offline || self.cachedQueue,
+                        constrained: self.conserveData, offline: filesOnly || self.connection.offline || self.cachedQueue || self.conserveData,
                         pool: self.catalogMatches),
-                  !Task.isCancelled, self.library.queue.nextID() == track.id else { return }
+                  !Task.isCancelled, self.library.queue.nextID() == track.id,
+                  StreamPolicy.permitsPreload(cached: audio.cached, offline: self.connection.offline,
+                                              limited: self.conserveData, cachedOnly: self.cachedQueue) else { return }
             self.prefetched = (track.id, audio, Date().addingTimeInterval(300))
             self.player.preload(track, url: audio.url)
         }
@@ -579,7 +589,7 @@ final class MusicStore: ObservableObject {
     func startRadio(_ mode: RadioMode, mood: String? = nil) {
         cancelStation()
         let query = mood?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let local = library.radio(mode).filter { item in
+        let local = library.radio(mode, offlineCache: connection.offline ? cachedIDs : nil).filter { item in
             guard !library.isDisliked(item) else { return false }
             if item.online == nil, item.title == SampleSong.title, item.artist == "小熊音乐",
                !library.isFavorite(item) { return false }
@@ -598,7 +608,9 @@ final class MusicStore: ObservableObject {
             guard let self else { return }
             let result = (try? await CatalogSearch.search(seed, source: source.id)) ?? []
             guard !Task.isCancelled else { return }
+            let rejected = self.library.collection.filter(self.library.isDisliked)
             var fresh = result.filter { song in
+                if rejected.contains(where: { SongMatch.sameRecording(song, $0) }) { return false }
                 guard let item = self.saved(song) else { return true }
                 return !self.library.isDisliked(item) && self.library.stats[item.id]?.lastPlayedAt == nil
             }
@@ -623,7 +635,7 @@ final class MusicStore: ObservableObject {
 
     private func radioSeed(_ mode: RadioMode) -> String {
         let defaults = mode == .dj ? ["DJ 舞曲", "电子音乐", "夜跑音乐"] : ["轻音乐", "华语民谣", "爵士", "钢琴曲"]
-        let scored = RecommendationEngine.rank(library.tracks, stats: library.stats)
+        let scored = RecommendationEngine.rank(library.collection, stats: library.stats)
         let picks = scored.filter { entry in
             let history = library.stats[entry.id] ?? ListeningStats()
             return !history.isDisliked && (history.isFavorite || history.listeningSeconds > 30 || history.completions > 0)
@@ -640,6 +652,10 @@ final class MusicStore: ObservableObject {
         catalogMatches = tracks
         let queue = collect(tracks)
         guard let first = queue.first else {
+            if connection.offline {
+                message = "当前离线，没有匹配的本地或已缓存歌曲。可前往「我的」查看已缓存的音乐。"
+                return
+            }
             message = mode == .favorites ? "点爱心收藏几首歌，就可以听喜欢的歌了。" : "没有匹配的歌曲。换个关键词，或先搜索、导入一些音乐。"
             return
         }

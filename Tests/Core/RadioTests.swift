@@ -48,6 +48,24 @@ final class RadioTests: XCTestCase {
         XCTAssertEqual(Set(RadioMode.allCases.map(\.title)).count, 4)
     }
 
+    func testOfflineRadioFiltersBeforeTakingTheLimitAndIgnoresTemporarySuggestions() {
+        var library = MusicLibrary()
+        let local = song("Local")
+        var cached = song("Cached")
+        cached.online = OnlineSong(source: "wy", songID: "10")
+        var remote = song("Online")
+        remote.online = OnlineSong(source: "kw", songID: "11")
+        var temporary = song("Not yet played")
+        temporary.queueOnly = true
+        library.add([local, cached, remote, temporary])
+        library.toggleFavorite(remote)
+        library.toggleFavorite(cached)
+        XCTAssertEqual(library.radio(.favorites, count: 1, offlineCache: [cached.id]).map(\.id), [cached.id])
+        XCTAssertEqual(library.radio(.personal, offlineCache: []).map(\.id), [local.id])
+        XCTAssertEqual(Set(library.radio(.dj, offlineCache: [cached.id]).map(\.id)), [local.id, cached.id])
+        XCTAssertEqual(Set(library.radio(.discovery).map(\.id)), [local.id, cached.id, remote.id])
+    }
+
     func testSeededMixIsReproducibleAndFreshForDifferentDraws() {
         var library = MusicLibrary()
         library.add((1...20).map { song("Title \($0)") })

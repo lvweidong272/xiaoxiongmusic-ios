@@ -31,6 +31,27 @@ final class OnlineIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAutomaticQualityRespectsConstrainedNetworksAndProviderDowngrade() async throws {
+        var config = SourceConfig()
+        config.audioEndpoint = "https://service.example.org/v1/music/resolve-url"
+        config.cacheMB = 0
+        config.lines = config.lines.filter { $0.id == "kw" }
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        for limited in [false, true] {
+            let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.org") }, send: { request in
+                let fields = try JSONDecoder().decode(AudioEndpoint.Request.self, from: XCTUnwrap(request.httpBody))
+                XCTAssertEqual(fields.level, limited ? "standard" : "exhigh")
+                return LXResponse(statusCode: 200, headers: [:],
+                    body: #"{"code":0,"data":{"url":"https://media.example.org/song.mp3","level":"standard","duration":48}}"#)
+            })
+            let actual = try await PlaybackResolver.find(song("kw"), config: config, lx: lx, constrained: limited,
+                offline: false, endpointTransport: transport) { $0 }
+            XCTAssertEqual(actual.quality, "standard")
+            XCTAssertEqual(actual.label, "标准")
+        }
+    }
+
     private func song(_ source: String, id: String = "42") -> Track {
         var item = Track(title: "星海来信", artist: "小熊音乐", album: "", filename: "", duration: 48)
         item.online = OnlineSong(source: source, songID: id)

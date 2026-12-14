@@ -16,18 +16,19 @@ enum RadioMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 extension MusicLibrary {
-    func radio(_ mode: RadioMode, count: Int = 30) -> [Track] {
+    func radio(_ mode: RadioMode, count: Int = 30, offlineCache: Set<UUID>? = nil) -> [Track] {
         var random = SystemRandomNumberGenerator()
-        return radio(mode, count: count, now: Date(), using: &random)
+        return radio(mode, count: count, now: Date(), using: &random, offlineCache: offlineCache)
     }
 
     func radio<R: RandomNumberGenerator>(
-        _ mode: RadioMode, count: Int, now: Date, using random: inout R
+        _ mode: RadioMode, count: Int, now: Date, using random: inout R, offlineCache: Set<UUID>? = nil
     ) -> [Track] {
         guard count > 0, !tracks.isEmpty else { return [] }
-        let ranked = RecommendationEngine.rank(tracks, stats: stats, now: now)
+        let ranked = RecommendationEngine.rank(collection, stats: stats, now: now)
         var choices: [RadioChoice] = []
         for item in ranked {
+            if let offlineCache, item.track.online != nil, !offlineCache.contains(item.id) { continue }
             let history = stats[item.id] ?? ListeningStats()
             if mode == .favorites && !history.isFavorite { continue }
             var score = item.score + Double.random(in: -1.5...1.5, using: &random)

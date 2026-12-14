@@ -20,6 +20,12 @@ struct StreamPolicy {
         url.scheme?.lowercased() == "https" && url.host?.isEmpty == false
     }
 
+    /// An address prepared on Wi-Fi is no longer a usable preload after the
+    /// network drops or switches to Low Data Mode. Files remain available.
+    static func permitsPreload(cached: Bool, offline: Bool, limited: Bool, cachedOnly: Bool) -> Bool {
+        cached || (!offline && !limited && !cachedOnly)
+    }
+
     // Do not follow plaintext redirects. Some public links still give out a
     // legacy HTTP location for a CDN that also serves the same path over TLS.
     static func secureRedirect(_ location: String, from origin: URL) -> URL? {

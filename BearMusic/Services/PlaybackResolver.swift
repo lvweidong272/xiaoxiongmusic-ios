@@ -51,7 +51,7 @@ enum PlaybackResolver {
                       lx: LXSource, constrained: Bool, offline: Bool) async -> ResolvedAudio? {
         guard let song = track.online, !Task.isCancelled else { return nil }
         let audio = try? await find(track, config: config, lx: lx, constrained: constrained,
-                                    offline: offline, pool: pool, limitLookup: true)
+                                    offline: offline, pool: pool, limitLookup: constrained)
         guard let audio, !Task.isCancelled else { return nil }
         if checked.count > 64 { checked.removeAll() }
         checked[song.key] = CheckedAudio(audio: audio, expiry: Date().addingTimeInterval(120), limited: constrained)
@@ -132,6 +132,11 @@ enum PlaybackResolver {
             }
             let options = active.first { $0.id == source }?.levels ?? []
             let fallbackLevels = config.quality.levels(constrained: constrained, supported: options)
+            if let key = exact.online?.key, let item = checked[key], item.expiry > Date(),
+               !item.audio.cached, item.audio.url != badURL, item.limited == constrained,
+               item.audio.source == source {
+                return item.audio
+            }
             if let result = try await direct(exact, levels: fallbackLevels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
         }
         try Task.checkCancellation()

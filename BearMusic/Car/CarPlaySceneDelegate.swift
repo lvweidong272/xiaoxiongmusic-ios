@@ -31,7 +31,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         interfaceController.setRootTemplate(tabs, animated: false, completion: nil)
 
         changes = store.$library
-            .map { Catalog(tracks: $0.tracks, stats: $0.stats, current: $0.queue.currentID) }
+            .map { Catalog(tracks: $0.collection, stats: $0.stats, current: $0.queue.currentID) }
             .removeDuplicates()
             .combineLatest(store.player.$isPlaying.removeDuplicates())
             .receive(on: DispatchQueue.main)
@@ -53,10 +53,11 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     private func refresh() {
         let library = store.library
-        let ranked = RecommendationEngine.rank(library.tracks, stats: library.stats)
+        let songs = library.collection
+        let ranked = RecommendationEngine.rank(songs, stats: library.stats)
         display(ranked.map(\.track), in: picks)
-        display(library.tracks.reversed().filter(library.isFavorite), in: favorites)
-        display(Array(library.tracks.reversed()), in: all)
+        display(songs.reversed().filter(library.isFavorite), in: favorites)
+        display(Array(songs.reversed()), in: all)
     }
 
     private func display(_ tracks: [Track], in list: CPListTemplate) {

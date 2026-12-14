@@ -329,7 +329,8 @@ struct SearchView: View {
                     HStack(spacing: 6) {
                         if checking != nil { ProgressView().controlSize(.small) }
                         else { Image(systemName: "checkmark.circle") }
-                        Text(checking != nil ? "停止检测" : checked.isEmpty ? "查找可播" : "再查一组")
+                        Text(checking != nil ? "停止检测" : checked.isEmpty ? "查找可播" :
+                            checked.count >= songs.count ? "重新检测" : "再查一组")
                     }
                 }.foregroundStyle(Color.polarMint)
                 Spacer()
@@ -356,14 +357,15 @@ struct SearchView: View {
 
     private func verify(_ songs: [Track]) {
         editing = false
-        let direct = songs.filter { supported.contains($0.online?.source ?? "") }
-        let candidates = direct.isEmpty ? songs : direct
-        let remaining = candidates.filter { !checked.contains($0.online?.key ?? "") }
-        if remaining.isEmpty { resetChecks() }
-        let next = remaining.isEmpty ? candidates : remaining
+        let limited = store.connection.constrained || store.connection.mobile
+        var next = PlaybackCheckBatch.next(in: songs, direct: supported, checked: checked, limited: limited)
+        if next.isEmpty {
+            resetChecks()
+            next = PlaybackCheckBatch.next(in: songs, direct: supported, checked: [], limited: limited)
+        }
         // Explicit action only. Check a small batch, at most two requests in parallel,
         // and reuse a validated address when the listener taps the result.
-        let batch = Array(next.prefix(direct.isEmpty ? 4 : 8))
+        let batch = next
         checking = Task { @MainActor in
             for start in stride(from: 0, to: batch.count, by: 2) {
                 if Task.isCancelled { return }
@@ -507,7 +509,7 @@ struct SearchView: View {
         return HStack(spacing: 5) {
             Button {
                 if source == nil { store.play(track, in: collection) }
-                else { store.playOnline(track, in: collection) }
+                else { store.playOnline(track, in: collection, verifiedKeys: Set(playable.keys)) }
                 close()
             } label: {
                 HStack(spacing: 12) {
@@ -527,7 +529,8 @@ struct SearchView: View {
                                 } else if let key = track.online?.key, checked.contains(key) {
                                     Text("未取得音频").foregroundStyle(.secondary)
                                 } else if !supported.contains(source) {
-                                    Text("仅搜索").foregroundStyle(.secondary)
+                                    Text(lines.contains { supported.contains($0.id) } ? "可匹配其他线路" : "仅搜索")
+                                        .foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }.font(.caption2.weight(.medium))
                         }
