@@ -3,13 +3,13 @@ import XCTest
 @testable import BearMusic
 
 final class LyricsLookupTests: XCTestCase {
-    private let hash = String(repeating: "A", count: 32)
+    private let recordingHash = String(repeating: "A", count: 32)
     private let sources = ["kg", "wy", "tx"]
 
     private func song(source: String? = nil, title: String = "纸飞机",
                       artist: String = "元月", album: String = "云朵", duration: Double = 210) -> Track {
         var track = Track(title: title, artist: artist, album: album, filename: "private-name.mp3", duration: duration)
-        if let source { track.online = OnlineSong(source: source, songID: source == "kg" ? hash : "1234") }
+        if let source { track.online = OnlineSong(source: source, songID: source == "kg" ? recordingHash : "1234") }
         track.genre = "民谣"
         return track
     }
@@ -27,7 +27,7 @@ final class LyricsLookupTests: XCTestCase {
     }
 
     func testDirectKGUsesPublicHashAndMillisecondsWithoutSendingLocalPath() async {
-        let expectedHash = hash
+        let expectedHash = recordingHash
         let response = await LyricsLookup.automatic(song(source: "kg"), activeSources: sources) { url, _ in
             XCTAssertEqual(url.host, "m.kugou.com")
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
