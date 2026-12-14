@@ -35,7 +35,7 @@ struct RadioView: View {
                 customStation
                 RadioPicks()
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, MusicStyle.gutter)
             .padding(.vertical, 14)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -92,10 +92,21 @@ struct RadioView: View {
                 Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
             }
             .padding(14)
-            .background(Color.polarMint.opacity(0.055), in: RoundedRectangle(cornerRadius: 17))
+            .glassCard(.polarMint)
+            .overlay(alignment: .bottomLeading) {
+                GeometryReader { geo in
+                    Capsule().fill(Color.polarMint.opacity(0.7))
+                        .frame(width: geo.size.width * CGFloat(taste.ratio))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .background(Color.berry.opacity(0.6), in: Capsule())
+                }
+                .frame(height: 3)
+                .padding(.horizontal, 18)
+                .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressStyle(haptic: true))
         .accessibilityHint("选择喜欢的曲风，调整熟悉歌曲和新歌的比例")
     }
 
@@ -122,7 +133,7 @@ struct RadioView: View {
                     .frame(minHeight: 46)
                     .background(mode.tint, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(haptic: true))
             .disabled(!canPlay)
             .opacity(canPlay ? 1 : 0.45)
             .padding(.top, 4)
@@ -144,7 +155,7 @@ struct RadioView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(.white.opacity(0.10))
+            RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(MusicStyle.rim)
         }
     }
 
@@ -181,12 +192,14 @@ struct RadioView: View {
                 let selected = choice == mode
                 Button {
                     editingKeyword = false
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { selection = choice }
+                    withAnimation(reduceMotion ? nil : MusicStyle.spring) { selection = choice }
                 } label: {
                     VStack(spacing: 8) {
                         Image(systemName: choice.symbol)
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(selected ? choice.tint : Color.white.opacity(0.63))
+                            .scaleEffect(selected && !reduceMotion ? 1.12 : 1)
+                            .shadow(color: choice.tint.opacity(selected ? 0.52 : 0), radius: 9)
                             .frame(height: 25)
                         Text(choice.title).font(.caption.weight(.medium))
                             .foregroundStyle(selected ? Color.white : .white.opacity(0.7))
@@ -202,7 +215,7 @@ struct RadioView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PlayerPressStyle(haptic: true))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityHint("切换电台模式")
             }
@@ -246,10 +259,10 @@ struct RadioView: View {
             }
             .accessibilityLabel(liked ? "取消喜欢" : "喜欢这首歌")
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressStyle(haptic: true))
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassCard(mode.tint, radius: 16)
     }
 
     private var moodPicker: some View {
@@ -262,24 +275,9 @@ struct RadioView: View {
                         store.startRadio(.dj, mood: mood.rawValue)
                         store.path.removeAll()
                     } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: mood.symbol)
-                                .foregroundStyle(mood.tint).font(.title3.weight(.medium))
-                            Text(mood.rawValue)
-                                .font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
-                            Spacer(minLength: 1)
-                            Image(systemName: active ? "waveform" : "play.fill")
-                                .font(.caption2.weight(.semibold)).foregroundStyle(mood.tint)
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 60)
-                        .background(
-                            LinearGradient(colors: [mood.tint.opacity(0.22), mood.tint.opacity(0.06)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
+                        moodCard(mood, active: active)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlayerPressStyle(haptic: true))
                     .accessibilityLabel("播放 DJ 电台，\(mood.rawValue)")
                     .accessibilityAddTraits(active ? .isSelected : [])
                 }
@@ -287,6 +285,33 @@ struct RadioView: View {
             Text("结合曲风和你的听歌偏好排歌，保留原曲节奏。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
+    }
+
+    private func moodCard(_ mood: RadioMood, active: Bool) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: mood.symbol)
+                .foregroundStyle(mood.tint).font(.title3.weight(.semibold))
+                .shadow(color: mood.tint.opacity(0.55), radius: 9)
+                .scaleEffect(active && !reduceMotion ? 1.14 : 1)
+            Text(mood.rawValue)
+                .font(MusicStyle.label).lineLimit(1).minimumScaleFactor(0.8)
+            Spacer(minLength: 1)
+            Image(systemName: active ? "waveform" : "play.fill")
+                .font(.caption2.weight(.semibold)).foregroundStyle(mood.tint)
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 63)
+        .background {
+            RadialGradient(colors: [mood.tint.opacity(active ? 0.48 : 0.23), .clear],
+                           center: .leading, startRadius: 0, endRadius: 120)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .glassCard(mood.tint, radius: 16)
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(mood.tint.opacity(active ? 0.65 : 0))
+        }
+        .animation(reduceMotion ? nil : MusicStyle.spring, value: active)
     }
 
     private var customStation: some View {
@@ -313,11 +338,11 @@ struct RadioView: View {
                 .disabled(term.isEmpty)
                 .accessibilityLabel("按关键词探索新歌")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(haptic: true))
             .padding(.leading, 14)
             .padding(.trailing, 5)
             .padding(.vertical, 5)
-            .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .glassCard(mode.tint, radius: 16)
         }
     }
 
@@ -359,7 +384,6 @@ private struct RadioTasteEditor: View {
                         styleButton(genre)
                     }
                 }
-                Divider()
                 VStack(alignment: .leading, spacing: 13) {
                     Text("私人电台选曲比例").font(.headline)
                     HStack {
@@ -386,6 +410,9 @@ private struct RadioTasteEditor: View {
                         .font(.footnote).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(16)
+                .glassCard(.berry)
+                .sensoryFeedback(.selection, trigger: fresh)
                 Button("恢复默认口味") {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         draft = RadioTaste()
@@ -426,10 +453,17 @@ private struct RadioTasteEditor: View {
             }
             .foregroundStyle(selected ? Color.midnight : .white)
             .frame(maxWidth: .infinity, minHeight: 46)
-            .background(selected ? Color.polarMint : .white.opacity(0.08), in: Capsule())
+            .background {
+                let tint: Color = selected ? .polarMint : .auroraLilac
+                Capsule().fill(LinearGradient(colors: [tint.opacity(selected ? 1 : 0.21),
+                                                       tint.opacity(selected ? 0.8 : 0.05)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+            .overlay { Capsule().strokeBorder(MusicStyle.rim) }
+            .scaleEffect(!reduceMotion && selected ? 1.025 : 1)
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressStyle(haptic: true))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -473,7 +507,7 @@ private struct RadioPicks: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlayerPressStyle(haptic: true))
                 }
             }
         }

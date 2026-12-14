@@ -10,6 +10,7 @@ struct PlayerScreen: View {
     @ObservedObject var player: PlayerEngine
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingLyrics = false
+    @State private var artwork: PlayerArtwork?
     @State private var preview: Double?
     @State private var newPlaylist = false
     @State private var playlistName = ""
@@ -29,12 +30,17 @@ struct PlayerScreen: View {
     private var elapsed: Double { active ? player.elapsed : store.library.position }
     private var failure: String? { store.playbackError ?? player.errorMessage }
 
-    var body: some View {
+    private var currentArt: PlayerArtwork? { artwork?.trackID == track?.id ? artwork : nil }
+    private var palette: ArtworkPalette? {
+        currentArt?.palette ?? track.map { ArtworkPalette.fallback(for: $0.id) }
+    }
+
+    private var layout: some View {
         GeometryReader { geo in
             let height = geo.size.height
             let width = geo.size.width
             let inset: CGFloat = width < 370 ? 16 : 21
-            let compact = height < 730
+            let compact = height < 730 || showingLyrics
             let wide = width > height && width >= 540
             VStack(spacing: 0) {
                 header.frame(height: 48)
@@ -56,7 +62,7 @@ struct PlayerScreen: View {
                         Spacer(minLength: 4)
                         stage(track, side: side)
                             .frame(maxWidth: .infinity)
-                            .frame(height: side)
+                            .frame(height: showingLyrics ? max(110, height - 346) : side)
                         Spacer(minLength: 6)
                         caption(track).frame(height: compact ? 46 : 60, alignment: .leading)
                         playbackTools(track, compact: compact)
@@ -70,7 +76,10 @@ struct PlayerScreen: View {
             .padding(.horizontal, inset)
             .frame(width: width, height: height)
         }
-        .background { background.ignoresSafeArea() }
+    }
+
+    var body: some View {
+        layout.background { background.ignoresSafeArea() }
         .overlay(alignment: .bottom) { note }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressStyle())
@@ -156,22 +165,19 @@ struct PlayerScreen: View {
     }
     #endif
 
-    private var background: some View {
-        ZStack {
+    @ViewBuilder private var background: some View {
+        if let track, let palette {
+            let revision = store.artworkRevision
+            PlayerAtmosphere(palette: palette, playing: active && player.isPlaying && store.path.isEmpty)
+                .overlay(Color.black.opacity(showingLyrics ? 0.29 : 0))
+                .allowsHitTesting(false)
+                .task(id: "\(track.id)-\(revision)") {
+                    let value = await PlayerArtworkCache.shared.artwork(for: track, revision: revision)
+                    if !Task.isCancelled { artwork = value }
+                }
+        } else {
             Color.midnight
-            if let track {
-                ArtworkView(track: track, thumbnail: true)
-                    .scaleEffect(1.5)
-                    .blur(radius: 60)
-                    .opacity(0.8)
-                    .id("\(track.id)\(store.artworkRevision)")
-            }
-            LinearGradient(colors: [.black.opacity(0.32), .black.opacity(0.10),
-                                    .midnight.opacity(0.55), .black.opacity(0.72)],
-                           startPoint: .top, endPoint: .bottom)
         }
-        .clipped()
-        .allowsHitTesting(false)
     }
 
     private var note: some View {
@@ -183,9 +189,8 @@ struct PlayerScreen: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
                     .padding(.horizontal, 17).padding(.vertical, 11)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 19))
                     .background(Color.midnight.opacity(0.65), in: RoundedRectangle(cornerRadius: 19))
-                    .overlay { RoundedRectangle(cornerRadius: 19).strokeBorder(.white.opacity(0.12)) }
+                    .glassCard(.polarMint, radius: 19)
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 5)
                     .id(text)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -228,7 +233,7 @@ struct PlayerScreen: View {
                 Label("音源", systemImage: "slider.horizontal.3")
                     .font(.subheadline.weight(.medium))
                     .padding(.horizontal, 13).padding(.vertical, 7)
-                    .background(.white.opacity(0.1), in: Capsule()).frame(minHeight: 44)
+                    .glassPill().frame(minHeight: 44)
             }
             Button { search() } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .semibold))
@@ -240,17 +245,20 @@ struct PlayerScreen: View {
         }
     }
 
-    @ViewBuilder private func stage(_ track: Track, side: CGFloat) -> some View {
-        if showingLyrics {
-            LyricsView(lyrics: store.lyrics, time: preview ?? elapsed, seek: { seek($0, for: track.id) },
-                       addLyrics: { store.path.append(.lyrics(track.id)) })
-                .id(track.id)
-                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 38)))
-        } else {
-            PlayerCover(track: track, artworkRevision: store.artworkRevision,
-                        side: side, direction: previousSelection == track.id ? .previous : .next,
-                        showLyrics: toggleLyrics, changeSong: changeSong)
-                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
+    private func stage(_ track: Track, side: CGFloat) -> some View {
+        ZStack {
+            if showingLyrics {
+                LyricsView(lyrics: store.lyrics, time: preview ?? elapsed, seek: { seek($0, for: track.id) },
+                           addLyrics: { store.path.append(.lyrics(track.id)) }, returnToCover: toggleLyrics)
+                    .id(track.id)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 38)))
+            } else {
+                PlayerCover(track: track, artwork: currentArt,
+                            palette: palette ?? .fallback(for: track.id), playing: active && player.isPlaying,
+                            side: side, direction: previousSelection == track.id ? .previous : .next,
+                            showLyrics: toggleLyrics, changeSong: changeSong)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
+            }
         }
     }
 
@@ -261,7 +269,7 @@ struct PlayerScreen: View {
                     Label("返回封面", systemImage: "chevron.left")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(Color.polarMint)
                         .padding(.horizontal, 13).frame(height: 35)
-                        .background(Color.polarMint.opacity(0.12), in: Capsule())
+                        .glassPill(.polarMint)
                         .frame(minHeight: 44)
                 }
                 Spacer(minLength: 0)
@@ -355,9 +363,11 @@ struct PlayerScreen: View {
                 }
                 .font(.footnote.weight(.semibold))
                 .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(.white.opacity(0.10), in: Capsule())
+                .glassPill()
                 .frame(minHeight: 44)
-            }.accessibilityLabel("音质设置，\(store.playbackLabel)")
+            }
+            .buttonStyle(PlayerPressStyle(haptic: true))
+            .accessibilityLabel("音质设置，\(store.playbackLabel)")
         }
     }
 
@@ -375,6 +385,7 @@ struct PlayerScreen: View {
                     .frame(width: 44, height: 44)
                     .symbolEffect(.bounce, value: reduceMotion ? 0 : favoritePulse)
                     .shadow(color: Color.berry.opacity(liked ? 0.36 : 0), radius: 7)
+                    .background { FavoriteRing(trigger: favoritePulse, liked: liked) }
             }.accessibilityLabel(liked ? "取消喜欢" : "喜欢")
             Spacer(minLength: 0)
             DownloadButton(track: track)
@@ -432,7 +443,9 @@ struct PlayerScreen: View {
             }
         } label: {
             Image(systemName: "ellipsis").frame(width: 44, height: 44)
-        }.accessibilityLabel("更多")
+        }
+        .buttonStyle(PlayerPressStyle(haptic: true))
+        .accessibilityLabel("更多")
     }
 
     private func dock(compact: Bool) -> some View {
@@ -449,6 +462,7 @@ struct PlayerScreen: View {
             }.disabled(track == nil).accessibilityLabel("上一首")
             Spacer()
             Button {
+                feedback &+= 1
                 if track == nil && !store.tuning { search() } else { store.togglePlayback() }
             } label: {
                 ZStack {
@@ -525,7 +539,10 @@ struct PlayerScreen: View {
     }
 
     private func toggleLyrics() {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) { showingLyrics.toggle() }
+        feedback &+= 1
+        withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.9)) {
+            showingLyrics.toggle()
+        }
     }
 
     private func seek(_ time: Double, for id: UUID) {
@@ -536,6 +553,24 @@ struct PlayerScreen: View {
         }
         player.seek(to: time)
         store.savePosition()
+    }
+}
+
+private struct FavoriteRing: View {
+    let trigger: Int
+    let liked: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Circle()
+            .strokeBorder(Color.berry, lineWidth: 1.5)
+            .phaseAnimator([0.0, 0.01, 1.0], trigger: trigger) { ring, phase in
+                ring.scaleEffect(0.55 + CGFloat(phase) * 0.55)
+                    .opacity(liked && !reduceMotion && phase > 0 ? 1 - phase : 0)
+            } animation: { phase in
+                phase == 1 && !reduceMotion ? .easeOut(duration: 0.42) : nil
+            }
+            .allowsHitTesting(false)
     }
 }
 

@@ -1,12 +1,5 @@
 import SwiftUI
 
-extension Color {
-    static let polarMint = Color(red: 0.40, green: 1, blue: 0.89)
-    static let auroraLilac = Color(red: 0.71, green: 0.59, blue: 1)
-    static let berry = Color(red: 1, green: 0.45, blue: 0.66)
-    static let midnight = Color(red: 0.034, green: 0.045, blue: 0.096)
-}
-
 enum TimeLabel {
     static func text(_ time: Double) -> String {
         let s = time.isFinite ? Int(min(86_400_000, max(0, time))) : 0
@@ -24,6 +17,7 @@ struct WaveformView: View {
     @Binding var preview: Double?
     let seek: (Double) -> Void
     @GestureState private var touching = false
+    @State private var committed = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var canSeek: Bool { duration.isFinite && duration > 0 }
@@ -43,7 +37,7 @@ struct WaveformView: View {
                 let ink = LinearGradient(colors: [.polarMint, .cyan, .auroraLilac, .berry],
                                          startPoint: .leading, endPoint: .trailing)
                 ZStack(alignment: .leading) {
-                    path.fill(ink).opacity(0.47)
+                    path.fill(ink).opacity(touching ? 0.28 : 0.47)
                     path.fill(ink)
                         .mask(alignment: .leading) {
                             Rectangle().frame(width: progress)
@@ -55,13 +49,14 @@ struct WaveformView: View {
                             .frame(width: touching ? 3 : 2, height: max(2, geo.size.height - 3))
                             .shadow(color: .polarMint.opacity(0.85), radius: touching ? 7 : 3)
                             .overlay(alignment: .top) {
-                                Circle().fill(Color.white).frame(width: 7, height: 7)
+                                Circle().fill(Color.white).frame(width: 10, height: 10)
                                     .opacity(touching ? 1 : 0)
                             }
                             .offset(x: max(0, min(width - 3, progress - 1)))
                     }
                 }
                 .frame(width: width, height: geo.size.height, alignment: .leading)
+                .scaleEffect(x: 1, y: touching && !reduceMotion ? 1.06 : 1)
                 .animation(reduceMotion || touching ? nil : .linear(duration: 0.17), value: fraction)
                 .contentShape(Rectangle())
                 .allowsHitTesting(canSeek)
@@ -74,7 +69,7 @@ struct WaveformView: View {
                     .onEnded { value in
                         let time = seconds(at: value.location.x, width: geo.size.width)
                         preview = nil
-                        if canSeek { seek(time) }
+                        if canSeek { committed &+= 1; seek(time) }
                     })
             }
             .frame(minHeight: 44)
@@ -89,8 +84,9 @@ struct WaveformView: View {
                 Spacer()
                 Text(canSeek ? TimeLabel.text(duration) : "–:––").foregroundStyle(.white.opacity(0.64))
             }
-            .font(.system(.caption, design: .rounded, weight: .medium).monospacedDigit())
+            .font(MusicStyle.digits)
         }
+        .sensoryFeedback(.selection, trigger: committed)
         .onChange(of: touching) { _, active in if !active { preview = nil } }
         .onDisappear { preview = nil }
         .accessibilityElement(children: .ignore)

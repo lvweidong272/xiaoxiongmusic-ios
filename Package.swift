@@ -6,6 +6,8 @@ let package = Package(
     name: "BearCore",
     platforms: [.macOS(.v13), .iOS(.v17)],
     targets: [
+        .target(name: "PlayerPresentation", path: "Presentation", exclude: ["Tests"]),
+        .testTarget(name: "PlayerPresentationTests", dependencies: ["PlayerPresentation"], path: "Presentation/Tests"),
         .target(
             name: "BearCore",
             path: "BearMusic",

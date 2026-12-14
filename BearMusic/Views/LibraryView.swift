@@ -77,6 +77,7 @@ private struct LibraryScreen: View {
     @EnvironmentObject private var store: MusicStore
     @EnvironmentObject private var downloads: DownloadStore
     @Environment(\.dismiss) private var back
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var search = ""
     @State private var removing: Track?
     @State private var deleting: UserPlaylist?
@@ -233,7 +234,10 @@ private struct LibraryScreen: View {
             Text("\(library.playlists.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Spacer()
             Button { beginPlaylist() } label: {
-                Label("新建", systemImage: "plus").font(.subheadline.bold()).frame(minHeight: 44)
+                Label("新建", systemImage: "plus").font(MusicStyle.label)
+                    .foregroundStyle(Color.polarMint)
+                    .padding(.horizontal, 12).frame(height: 33)
+                    .glassPill(.polarMint).frame(minHeight: 44)
             }
             .buttonStyle(.borderless)
         }
@@ -241,15 +245,12 @@ private struct LibraryScreen: View {
         if library.playlists.isEmpty {
             Button { beginPlaylist() } label: {
                 Label("创建第一张歌单", systemImage: "music.note.list")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .font(MusicStyle.label)
+                    .foregroundStyle(Color.auroraLilac)
                     .frame(maxWidth: .infinity, minHeight: 68)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(.white.opacity(0.23), style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
-                    }
+                    .glassCard(.auroraLilac, radius: 16)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
             .libraryRow()
         } else {
             ForEach(library.playlists) { list in
@@ -297,13 +298,9 @@ private struct LibraryScreen: View {
                 }
             }
             .padding(15)
-            .background(
-                LinearGradient(colors: [accent.opacity(0.21), accent.opacity(0.06)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-            )
+            .glassCard(accent, radius: 18)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
     }
 
     private func link(_ target: LibrarySection, icon: String, count: Int?) -> some View {
@@ -318,7 +315,7 @@ private struct LibraryScreen: View {
             .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
     }
 
     private func playlistLabel(_ list: UserPlaylist) -> some View {
@@ -339,7 +336,10 @@ private struct LibraryScreen: View {
                 Text("\(list.trackIDs.count) 首").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 5)
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(.auroraLilac, radius: 16)
+        .padding(.vertical, 3)
     }
 
     @ViewBuilder private var collection: some View {
@@ -385,7 +385,10 @@ private struct LibraryScreen: View {
         .frame(minHeight: 44)
         .libraryRow()
         if songs.isEmpty {
-            emptyCollection.libraryRow()
+            emptyCollection
+                .glassCard(.auroraLilac)
+                .padding(.top, 10)
+                .libraryRow()
         } else {
             ForEach(songs) { song in
                 songRow(song, reason: contents.reasons[song.id]) { play(song, in: songs) }
@@ -421,7 +424,7 @@ private struct LibraryScreen: View {
             Button(action: playSong) {
                 SongSummary(track: track, selected: active, playing: playing, reason: reason)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.97))
             .accessibilityHint("播放并返回播放器")
             if section == .disliked {
                 Button { store.toggleDislike(track) } label: {
@@ -433,9 +436,10 @@ private struct LibraryScreen: View {
                 Button { store.toggleFavorite(track) } label: {
                     Image(systemName: liked ? "heart.fill" : "heart")
                         .foregroundStyle(liked ? Color.berry : .white.opacity(0.55))
+                        .symbolEffect(.bounce, value: !reduceMotion && liked)
                         .frame(width: 44, height: 44)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PlayerPressStyle(haptic: true))
                 .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
             }
             Menu { actions(track) } label: {
@@ -630,7 +634,7 @@ private struct ListeningCard: View {
                     .frame(minHeight: 44)
                     .background(Color.polarMint, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
         }
         .padding(.trailing, textSize.isAccessibilitySize || covers.isEmpty ? 0 : 92)
         .padding(20)
@@ -664,7 +668,7 @@ private struct ListeningCard: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(.white.opacity(0.09))
+            RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(MusicStyle.rim)
         }
     }
 
@@ -767,7 +771,7 @@ private struct LibraryPlaylistPicker: View {
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .libraryRow()
             }

@@ -18,7 +18,7 @@ struct RecentSearches: View {
                     Button { confirmClear = true } label: {
                         Label("清空", systemImage: "trash")
                             .font(.subheadline).foregroundStyle(.secondary).frame(minHeight: 44)
-                    }.buttonStyle(.plain).accessibilityLabel("清空搜索记录")
+                    }.buttonStyle(PlayerPressStyle()).accessibilityLabel("清空搜索记录")
                 }
             }.frame(minHeight: 44)
             if terms.isEmpty {
@@ -47,8 +47,8 @@ struct RecentSearches: View {
                             }
                             .accessibilityLabel("删除搜索记录 \(term)")
                         }
-                        .buttonStyle(.plain)
-                        .background(.white.opacity(0.075), in: Capsule())
+                        .buttonStyle(PlayerPressStyle())
+                        .glassPill(.auroraLilac)
                         .transition(.opacity)
                     }
                 }

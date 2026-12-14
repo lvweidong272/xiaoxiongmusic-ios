@@ -8,6 +8,7 @@ struct DownloadButton: View {
     @EnvironmentObject private var store: MusicStore
     @EnvironmentObject private var downloads: DownloadStore
     @State private var showingFailure = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let song = store.saved(track) ?? track
@@ -49,6 +50,7 @@ struct DownloadButton: View {
                                 Circle().trim(from: 0, to: fraction)
                                     .stroke(Color.polarMint, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                                     .rotationEffect(.degrees(-90))
+                                    .animation(reduceMotion ? nil : .linear(duration: 0.2), value: fraction)
                             } else {
                                 ProgressView().controlSize(.small)
                             }
@@ -69,7 +71,7 @@ struct DownloadButton: View {
                 .accessibilityLabel("下载到本机")
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressStyle(haptic: true))
         .font(.system(size: 24, weight: .medium))
     }
 
@@ -86,6 +88,7 @@ struct DownloadsView: View {
     @EnvironmentObject private var downloads: DownloadStore
     @EnvironmentObject private var store: MusicStore
     @State private var deleting: DownloadStore.Item?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollView {
@@ -108,7 +111,8 @@ struct DownloadsView: View {
                     } description: {
                         Text("在播放器中点下载按钮，将允许下载的歌曲保存到本机。")
                     }
-                    .padding(.top, 30)
+                    .glassCard(.auroraLilac)
+                    .padding(.top, 8)
                 }
                 let local = store.library.collection.filter { $0.online == nil }
                 if !local.isEmpty {
@@ -118,7 +122,7 @@ struct DownloadsView: View {
                     }
                 }
             }
-            .padding(.horizontal, 19)
+            .padding(.horizontal, MusicStyle.gutter)
             .padding(.vertical, 18)
         }
         .background {
@@ -131,7 +135,7 @@ struct DownloadsView: View {
         .navigationTitle("我的下载")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(Color.midnight, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
         .preferredColorScheme(.dark)
         .tint(.polarMint)
         .confirmationDialog("移除本机下载？", isPresented: Binding(
@@ -158,7 +162,9 @@ struct DownloadsView: View {
                 .font(.subheadline.weight(.medium)).foregroundStyle(Color.polarMint)
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Text(downloads.items.count, format: .number)
-                    .font(.system(size: 38, weight: .semibold, design: .rounded))
+                    .font(.system(size: 38, weight: .semibold, design: .rounded).monospacedDigit())
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(reduceMotion ? nil : MusicStyle.spring, value: downloads.items.count)
                 Text("首").foregroundStyle(.secondary)
                 Spacer()
                 Text(size(downloads.bytesUsed)).font(.title3.monospacedDigit().weight(.medium))
@@ -172,7 +178,7 @@ struct DownloadsView: View {
             RoundedRectangle(cornerRadius: 24)
                 .fill(LinearGradient(colors: [.polarMint.opacity(0.13), .auroraLilac.opacity(0.15)],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay { RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.09)) }
+                .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(MusicStyle.rim) }
         }
     }
 
@@ -184,7 +190,7 @@ struct DownloadsView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(job.track.title).font(.subheadline.weight(.medium)).lineLimit(1)
                     if job.error == nil {
-                        Text(progressLabel(job)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(progressLabel(job)).font(MusicStyle.digits).foregroundStyle(.secondary)
                     } else {
                         Text("下载未完成").font(.caption).foregroundStyle(Color.berry)
                     }
@@ -207,10 +213,13 @@ struct DownloadsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 ProgressView(value: job.fraction).progressViewStyle(.linear)
+                    .tint(.polarMint)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: job.fraction)
             }
         }
         .padding(14)
-        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 17))
+        .glassCard(job.error == nil ? .polarMint : .berry, radius: 17)
+        .buttonStyle(PlayerPressStyle(haptic: true))
     }
 
     private func songRow(_ item: DownloadStore.Item) -> some View {
@@ -245,7 +254,7 @@ struct DownloadsView: View {
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
             if let file {
                 ShareLink(item: ExportedSong(url: file, title: track?.title ?? item.title,
                                              artist: track?.artist ?? item.artist),
@@ -276,7 +285,7 @@ struct DownloadsView: View {
                     }
                     Spacer()
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(PlayerPressStyle(pressedScale: 0.97))
             ShareLink(item: ExportedSong(url: LibraryFiles.audioURL(for: track), title: track.title, artist: track.artist),
                       preview: SharePreview(Text(track.title))) {
                 Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)

@@ -34,7 +34,7 @@ struct SourceSettingsView: View {
                 playbackSection
                 cacheSection
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, MusicStyle.gutter)
             .padding(.vertical, 16)
             .disabled(activity != nil)
         }
@@ -174,7 +174,7 @@ struct SourceSettingsView: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .fill(LinearGradient(colors: [.polarMint.opacity(0.14), .auroraLilac.opacity(0.14)],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay { RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.1)) }
+                .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(MusicStyle.rim) }
         }
     }
 
@@ -207,7 +207,7 @@ struct SourceSettingsView: View {
                     .foregroundStyle(.white.opacity(0.8))
                     .frame(minHeight: 44)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.97))
             note("支持 Windows 版线路配置。文件不超过 1 MB，配置更新不会自动安装或运行新脚本。")
         }
     }
@@ -254,7 +254,7 @@ struct SourceSettingsView: View {
             Spacer()
             Text(store.settings.audioEndpoint == nil ? "可选" : "已设置")
                 .foregroundStyle(.secondary).font(.caption)
-        }.padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+        }.padding(16).glassCard(.polarMint)
     }
 
     private var lineSection: some View {
@@ -413,7 +413,7 @@ struct SourceSettingsView: View {
         VStack(alignment: .leading, spacing: 13, content: content)
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .glassCard(.auroraLilac)
     }
 
     private func download() {
@@ -524,6 +524,7 @@ private struct SourceLineRow: View {
         Toggle(isOn: $enabled) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(line.name).font(.body.weight(.medium)).lineLimit(2)
+                    .foregroundStyle(enabled ? Color.white : .white.opacity(0.66))
                 if hasEndpoint {
                     Text("\(provider) · 已配置取音接口").font(.caption).foregroundStyle(Color.polarMint)
                 } else if let qualities = lx.sources[line.id] {
@@ -537,10 +538,11 @@ private struct SourceLineRow: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if enabled, let status, !status.isEmpty {
-                    Text(status).font(.caption.monospacedDigit()).foregroundStyle(Color.auroraLilac)
+                    Text(status).font(MusicStyle.digits).foregroundStyle(Color.auroraLilac)
                 }
             }
         }
+        .sensoryFeedback(.selection, trigger: enabled)
     }
 }
 

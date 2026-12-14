@@ -92,6 +92,6 @@ jobs:
             if [ -s "$screenshot" ]; then files+=("$screenshot"); fi
           done
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
-            --title "小熊音乐 iOS 0.3.0 (5) · 自签预览版" \
+            --title "小熊音乐 iOS 0.4.0 (6) · 自签预览版" \
             --notes "iOS 17+，下载 BearMusic-unsigned.ipa 自行签名。全屏页面、最近搜索、可播版本优先、同录音换源、上下滑封面切歌、在线选歌词、独立离线下载及可调口味的私人电台。搜索截图用示例词展示布局，安装后只记录自己提交的搜索。默认音质为自动，播放时显示实际音质与线路。音源与内容可用性取决于服务授权。普通版不包含需要 Apple 单独授权的 CarPlay 场景。升级前请备份重要文件。" \
             "${files[@]}"
