@@ -1,13 +1,27 @@
 import Foundation
 
+struct UserPlaylist: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var name: String
+    var trackIDs: [UUID]
+}
+
 /// The queue may be a subset of the library, for instance when playing favorites.
 struct MusicLibrary: Codable, Equatable, Sendable {
     private(set) var tracks: [Track] = []
     private(set) var stats: [UUID: ListeningStats] = [:]
     private(set) var queue = PlaybackQueue()
     private(set) var position: Double = 0
+    private(set) var playlists: [UserPlaylist] = []
+    private(set) var totalListeningSeconds: Double = 0
 
     var current: Track? { track(queue.currentID) }
+
+    var history: [Track] {
+        tracks.compactMap { track in
+            stats[track.id]?.lastPlayedAt.map { (track, $0) }
+        }.sorted { $0.1 > $1.1 }.map(\.0)
+    }
 
     func track(_ id: UUID?) -> Track? {
         guard let id else { return nil }
@@ -15,6 +29,40 @@ struct MusicLibrary: Codable, Equatable, Sendable {
     }
 
     func isFavorite(_ track: Track) -> Bool { stats[track.id]?.isFavorite == true }
+    func isDisliked(_ track: Track) -> Bool { stats[track.id]?.isDisliked == true }
+
+    @discardableResult
+    mutating func createPlaylist(_ name: String) -> UserPlaylist? {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !playlists.contains(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }) else { return nil }
+        let playlist = UserPlaylist(id: UUID(), name: name, trackIDs: [])
+        playlists.append(playlist)
+        return playlist
+    }
+
+    mutating func deletePlaylist(_ id: UUID) {
+        playlists.removeAll { $0.id == id }
+    }
+
+    mutating func add(_ track: Track, to playlistID: UUID) {
+        guard self.track(track.id) != nil,
+              let index = playlists.firstIndex(where: { $0.id == playlistID }),
+              !playlists[index].trackIDs.contains(track.id) else { return }
+        playlists[index].trackIDs.append(track.id)
+    }
+
+    mutating func remove(_ track: Track, from playlistID: UUID) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        playlists[index].trackIDs.removeAll { $0 == track.id }
+    }
+
+    func tracks(in playlist: UserPlaylist) -> [Track] {
+        guard let saved = playlists.first(where: { $0.id == playlist.id }) else { return [] }
+        let byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return saved.trackIDs.compactMap { byID[$0] }
+    }
 
     mutating func add(_ incoming: [Track]) {
         var known = Set(tracks.map(\.id))
@@ -22,6 +70,14 @@ struct MusicLibrary: Codable, Equatable, Sendable {
         let newTracks = incoming.filter { known.insert($0.id).inserted }
         tracks += newTracks
         if wholeLibrary || queue.ids.isEmpty { queue.append(newTracks.map(\.id)) }
+    }
+
+    mutating func update(_ track: Track) {
+        guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { return }
+        var updated = track
+        if !updated.duration.isFinite || updated.duration < 0 { updated.duration = tracks[index].duration }
+        tracks[index] = updated
+        if queue.currentID == updated.id { remember(position, for: updated.id) }
     }
 
     mutating func select(_ track: Track, in collection: [Track]? = nil) {
@@ -55,6 +111,7 @@ struct MusicLibrary: Codable, Equatable, Sendable {
         let isCurrent = queue.currentID == track.id
         tracks.removeAll { $0.id == track.id }
         stats[track.id] = nil
+        for index in playlists.indices { playlists[index].trackIDs.removeAll { $0 == track.id } }
         queue.remove(track.id)
         if queue.ids.isEmpty { queue.append(tracks.map(\.id)) }
         if isCurrent { position = 0 }
@@ -63,6 +120,23 @@ struct MusicLibrary: Codable, Equatable, Sendable {
     mutating func toggleFavorite(_ track: Track) {
         guard self.track(track.id) != nil else { return }
         stats[track.id, default: ListeningStats()].isFavorite.toggle()
+        if isFavorite(track) { stats[track.id]?.isDisliked = false }
+    }
+
+    mutating func toggleDislike(_ track: Track) {
+        guard self.track(track.id) != nil else { return }
+        stats[track.id, default: ListeningStats()].isDisliked.toggle()
+        if isDisliked(track) { stats[track.id]?.isFavorite = false }
+    }
+
+    /// Accept elapsed listening intervals only. Playhead position may change because of a seek.
+    mutating func recordListening(_ seconds: Double, for id: UUID) {
+        guard seconds.isFinite, seconds > 0, queue.currentID == id || track(id) != nil else { return }
+        let total = totalListeningSeconds + seconds
+        let perTrack = (stats[id]?.listeningSeconds ?? 0) + seconds
+        guard total.isFinite, perTrack.isFinite else { return }
+        totalListeningSeconds = total
+        stats[id, default: ListeningStats()].listeningSeconds = perTrack
     }
 
     mutating func markPlayed(_ id: UUID, now: Date = Date()) {
@@ -88,11 +162,32 @@ struct MusicLibrary: Codable, Equatable, Sendable {
         var known = Set<UUID>()
         tracks = tracks.filter { known.insert($0.id).inserted }
         stats = stats.filter { known.contains($0.key) }
+        var playlistIDs = Set<UUID>()
+        playlists = playlists.filter { playlistIDs.insert($0.id).inserted }
+        for index in playlists.indices {
+            var seen = Set<UUID>()
+            playlists[index].trackIDs = playlists[index].trackIDs.filter {
+                known.contains($0) && seen.insert($0).inserted
+            }
+        }
         let oldID = queue.currentID
         for id in queue.ids where !known.contains(id) { queue.remove(id) }
         if queue.ids.isEmpty { queue.append(tracks.map(\.id)) }
         if queue.currentID != oldID || current == nil { position = 0 }
         if let current { remember(position, for: current.id) }
+    }
+}
+
+extension MusicLibrary {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        tracks = try values.decode([Track].self, forKey: .tracks)
+        stats = try values.decode([UUID: ListeningStats].self, forKey: .stats)
+        queue = try values.decode(PlaybackQueue.self, forKey: .queue)
+        position = try values.decode(Double.self, forKey: .position)
+        // The original index has no playlist or duration fields. Do not infer time from seeks.
+        playlists = try values.decodeIfPresent([UserPlaylist].self, forKey: .playlists) ?? []
+        totalListeningSeconds = max(0, try values.decodeIfPresent(Double.self, forKey: .totalListeningSeconds) ?? 0)
     }
 }
 

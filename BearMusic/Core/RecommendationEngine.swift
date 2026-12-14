@@ -5,6 +5,25 @@ struct ListeningStats: Codable, Equatable, Sendable {
     var completions = 0
     var skips = 0
     var lastPlayedAt: Date?
+    var isDisliked = false
+    var listeningSeconds: Double = 0
+
+    var unheard: Bool {
+        lastPlayedAt == nil && completions == 0 && skips == 0 && listeningSeconds == 0
+    }
+}
+
+extension ListeningStats {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        isFavorite = try values.decode(Bool.self, forKey: .isFavorite)
+        completions = max(0, try values.decode(Int.self, forKey: .completions))
+        skips = max(0, try values.decode(Int.self, forKey: .skips))
+        lastPlayedAt = try values.decodeIfPresent(Date.self, forKey: .lastPlayedAt)
+        isDisliked = try values.decodeIfPresent(Bool.self, forKey: .isDisliked) ?? false
+        if isDisliked { isFavorite = false }
+        listeningSeconds = max(0, try values.decodeIfPresent(Double.self, forKey: .listeningSeconds) ?? 0)
+    }
 }
 
 struct Recommendation: Identifiable, Equatable, Sendable {
@@ -21,37 +40,43 @@ enum RecommendationEngine {
         excluding currentID: UUID? = nil,
         now: Date = Date()
     ) -> [Recommendation] {
-        // A playing track still contributes to its artist's signal.
+        // The currently playing track still contributes to the listener's taste profile.
         var artistScores: [String: Double] = [:]
+        var genreScores: [String: Double] = [:]
         var seen = Set<UUID>()
         let candidates = tracks.filter { seen.insert($0.id).inserted }
         for track in candidates {
-            if let history = stats[track.id], let artist = artistKey(track.artist) {
-                artistScores[artist, default: 0] += preference(history)
-            }
+            guard let history = stats[track.id] else { continue }
+            let signal = preference(history)
+            if let artist = artistKey(track.artist) { artistScores[artist, default: 0] += signal }
+            if let genre = genreKey(track.genre) { genreScores[genre, default: 0] += signal }
         }
 
         var ranked: [Recommendation] = []
         for track in candidates where track.id != currentID {
             let history = stats[track.id] ?? ListeningStats()
+            guard !history.isDisliked else { continue }
             let direct = preference(history)
-            // Subtract this track so a solo artist cannot double the track's own score.
+            // Subtract the candidate's own contribution to avoid counting it twice.
             let others = artistKey(track.artist).map { artistScores[$0, default: 0] - direct } ?? 0
             let affinity = min(2.5, max(-0.5, others * 0.4))
-            let unheard = history.lastPlayedAt == nil && history.completions == 0 && history.skips == 0
+            let related = genreKey(track.genre).map { genreScores[$0, default: 0] - direct } ?? 0
+            let style = min(1.5, max(-0.4, related * 0.25))
             let recency = history.lastPlayedAt.map { date in
                 let elapsed = max(0, now.timeIntervalSince(date))
-                return 12 * max(0, 1 - elapsed / (6 * 3600))
+                return 18 * max(0, 1 - elapsed / (6 * 3600))
             } ?? 0
-            let score = direct + affinity + (unheard ? 0.4 : 0) - recency
+            let score = direct + affinity + style + (history.unheard ? 0.4 : 0) - recency
             let reason: String
             if history.isFavorite {
                 reason = "你喜欢的歌"
-            } else if affinity > 0 && affinity > direct {
+            } else if affinity > 0 && affinity >= style && affinity > direct {
                 reason = "来自你常听的歌手"
+            } else if style > 0 && style > direct {
+                reason = "与你喜欢的曲风相近"
             } else if history.completions > 0 && direct > 0 {
                 reason = "你曾完整听过"
-            } else if unheard {
+            } else if history.unheard {
                 reason = "还没听过"
             } else {
                 reason = "再听一次"
@@ -65,16 +90,29 @@ enum RecommendationEngine {
     }
 
     private static func preference(_ history: ListeningStats) -> Double {
+        if history.isDisliked { return -3 }
         // Diminishing returns keep long-running favourites from dominating forever.
         let finished = Double(max(0, history.completions))
         let skipped = Double(max(0, history.skips))
-        return (history.isFavorite ? 6 : 0) + 5 * finished / (finished + 3) - 8 * skipped / (skipped + 2)
+        let time = max(0, history.listeningSeconds)
+        let attention = 1.5 * (time / (time + 360))
+        return (history.isFavorite ? 6 : 0) + attention + 5 * finished / (finished + 3) - 8 * skipped / (skipped + 2)
     }
 
-    private static func artistKey(_ name: String) -> String? {
+    static func artistKey(_ name: String) -> String? {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch key {
         case "", "未知", "未知歌手", "未知艺术家", "unknown", "unknown artist", "various artists":
+            return nil
+        default:
+            return key
+        }
+    }
+
+    static func genreKey(_ name: String?) -> String? {
+        guard let key = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        switch key {
+        case "", "未知", "未知曲风", "unknown", "other", "其它", "其他":
             return nil
         default:
             return key

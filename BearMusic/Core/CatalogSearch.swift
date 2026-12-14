@@ -1,0 +1,300 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// Read-only catalog lookups. The result contains identifiers and display metadata only.
+enum CatalogSearch {
+    private typealias Object = [String: Any]
+    private static let pageSize = 20
+    private static let cursors = SearchCursors()
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 12
+        return URLSession(configuration: configuration)
+    }()
+
+    enum Failure: LocalizedError {
+        case unsupported, invalidQuery, unavailable, malformed, expiredPage
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupported: return "暂不支持这个音乐来源。"
+            case .invalidQuery: return "请缩短搜索词或检查页码。"
+            case .unavailable: return "该来源暂时无法提供公开搜索，请切换来源。"
+            case .malformed: return "该来源的搜索结果暂时无法读取。"
+            case .expiredPage: return "请从第一页重新搜索。"
+            }
+        }
+    }
+
+    static func search(_ keyword: String, source: String, page: Int = 1) async throws -> [Track] {
+        let term = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return [] }
+        try Task.checkCancellation()
+        var cursor: String?
+        if source == "qs", page > 1 {
+            guard let next = await cursors.get(term, page: page) else { throw Failure.expiredPage }
+            if next.isEmpty { return [] }
+            cursor = next
+        }
+        let request = try makeRequest(term, source: source, page: page, cursor: cursor)
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard let response = response as? HTTPURLResponse,
+              (200...299).contains(response.statusCode), response.url?.scheme == "https" else {
+            throw Failure.unavailable
+        }
+        let result = try decode(data, source: source)
+        if source == "qs" { await cursors.save(result.next, for: term, page: page + 1) }
+        return result.tracks
+    }
+
+    static func makeRequest(_ term: String, source: String, page: Int, cursor: String? = nil) throws -> URLRequest {
+        guard (1...1_000).contains(page), !term.isEmpty, term.utf8.count <= 512 else {
+            throw Failure.invalidQuery
+        }
+        let size = String(pageSize), number = String(page)
+        let endpoint: String
+        var parameters: [String: String]
+        switch source {
+        case "kw":
+            endpoint = "https://search.kuwo.cn/r.s"
+            parameters = ["all": term, "pn": String(page - 1), "rn": size, "ft": "music", "client": "kt",
+                          "encoding": "utf8", "rformat": "json", "newver": "1", "vermerge": "1",
+                          "mobi": "1", "issubtitle": "1"]
+        case "kg":
+            endpoint = "https://songsearch.kugou.com/song_search_v2"
+            parameters = ["keyword": term, "page": number, "pagesize": size,
+                          "platform": "WebFilter", "filter": "2", "iscorrection": "1"]
+        case "wy":
+            endpoint = "https://music.163.com/api/search/get/web"
+            parameters = ["s": term, "type": "1", "offset": String((page - 1) * pageSize), "limit": size]
+        case "tx":
+            endpoint = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+            parameters = ["w": term, "p": number, "n": size, "format": "json", "t": "0", "cr": "1"]
+        case "qs":
+            endpoint = "https://api-vehicle.volcengine.com/v2/search/type"
+            parameters = ["keyword": term, "search_source": "qishui", "search_type": "music", "limit": size]
+            if let cursor { parameters["search_params"] = cursor }
+        case "bili":
+            endpoint = "https://api.bilibili.com/x/web-interface/search/type"
+            parameters = ["search_type": "video", "keyword": term, "page": number, "page_size": size]
+        case "mg":
+            endpoint = "https://jadeite.migu.cn/music_search/v3/search/searchAll"
+            parameters = ["text": term, "pageNo": number, "pageSize": size, "searchSwitch": #"{"song":1}"#]
+        default:
+            throw Failure.unsupported
+        }
+        guard var components = URLComponents(string: endpoint) else { throw Failure.unsupported }
+        components.queryItems = parameters.map { URLQueryItem(name: $0.key, value: $0.value) }
+        // Form-style servers interpret a literal plus as whitespace.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url else { throw Failure.invalidQuery }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("BearMusic/0.2", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    static func decode(_ data: Data, source: String) throws -> (tracks: [Track], next: String) {
+        guard data.count <= 4_194_304,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? Object else {
+            throw Failure.malformed
+        }
+        let payload = object(root["data"])
+        let rows: Any?
+        var next = ""
+        switch source {
+        case "kw":
+            rows = root["abslist"]
+        case "kg":
+            guard text(root["status"]) == "1" else { throw Failure.unavailable }
+            rows = payload["lists"]
+        case "wy":
+            guard text(root["code"]) == "200" else { throw Failure.unavailable }
+            let result = object(root["result"])
+            rows = result["songs"] ?? (text(result["songCount"]) == "0" ? [] : nil)
+        case "tx":
+            guard text(root["code"]) == "0" else { throw Failure.unavailable }
+            rows = object(payload["song"])["list"]
+        case "qs":
+            guard text(root["errno"]) == "0" else { throw Failure.unavailable }
+            rows = payload["list"]
+            if text(payload["has_more"]) != "0" { next = text(payload["search_params"]) }
+        case "bili":
+            guard text(root["code"]) == "0" else { throw Failure.unavailable }
+            rows = payload["result"] ?? (text(payload["numResults"]) == "0" ? [] : nil)
+        case "mg":
+            let result = object(root["songResultData"] ?? payload["songResultData"])
+            guard !result.isEmpty else { throw Failure.unavailable }
+            rows = result["result"] ?? result["list"]
+        default:
+            throw Failure.unsupported
+        }
+        guard let items = rows as? [Any] else { throw Failure.malformed }
+        var seen = Set<String>()
+        var tracks: [Track] = []
+        for row in items.prefix(100) {
+            guard let track = song(object(row), source: source), let key = track.online?.key,
+                  seen.insert(key).inserted else { continue }
+            tracks.append(track)
+        }
+        if !items.isEmpty && tracks.isEmpty { throw Failure.malformed }
+        return (tracks, next)
+    }
+
+    private static func song(_ row: Object, source: String) -> Track? {
+        var id: String, title: String, artist: String, duration: Double
+        var album = "", cover = "", extra: [String: String] = [:]
+        switch source {
+        case "kw":
+            id = text(row["MUSICRID"])
+            if id.hasPrefix("MUSIC_") { id.removeFirst(6) }
+            title = text(row["SONGNAME"], row["NAME"])
+            artist = text(row["ARTIST"])
+            album = text(row["ALBUM"])
+            duration = seconds(row["DURATION"])
+            let short = text(row["web_albumpic_short"])
+            if !short.isEmpty { cover = "https://img4.kuwo.cn/star/albumcover/" + short }
+            extra["albumID"] = text(row["ALBUMID"])
+        case "kg":
+            id = text(row["FileHash"])
+            title = text(row["SongName"])
+            artist = text(row["SingerName"])
+            album = text(row["AlbumName"])
+            duration = seconds(row["Duration"])
+            extra = ["hash": id, "audioID": text(row["Audioid"]), "songID": text(row["SongID"]),
+                     "albumID": text(row["AlbumID"]), "mixSongID": text(row["MixSongID"], row["ID"])]
+        case "wy":
+            id = text(row["id"])
+            title = text(row["name"])
+            artist = names(row["artists"])
+            let release = object(row["album"])
+            album = text(release["name"])
+            duration = seconds(row["duration"]) / 1000
+            cover = text(release["picUrl"])
+            extra["albumID"] = text(release["id"])
+        case "tx":
+            id = text(row["songmid"])
+            title = text(row["songname"])
+            artist = names(row["singer"])
+            album = text(row["albumname"])
+            duration = seconds(row["interval"])
+            let albumMID = text(row["albummid"])
+            if !albumMID.isEmpty {
+                cover = "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMID).jpg"
+            }
+            extra = ["mid": id, "songID": text(row["songid"]), "albumMID": albumMID,
+                     "mediaMID": text(row["media_mid"], row["strMediaMid"])]
+        case "qs":
+            id = text(row["item_id"], row["track_id"], row["id"])
+            title = text(row["title"], row["name"])
+            artist = text(object(row["author_info"])["name"], row["artist_name"], row["sub_title"])
+            album = text(row["collection_name"], row["album_name"])
+            duration = seconds(row["duration"])
+            if duration <= 0 { duration = seconds(row["duration_ms"]) / 1000 }
+            cover = text(row["cover_url"])
+            extra["collectionID"] = text(row["collection_id"])
+        case "bili":
+            id = text(row["bvid"])
+            title = text(row["title"])
+            artist = text(row["author"])
+            album = text(row["typename"])
+            duration = seconds(row["duration"])
+            cover = text(row["pic"])
+            extra = ["bvid": id, "aid": text(row["aid"], row["id"]), "cid": text(row["cid"])]
+        case "mg":
+            id = text(row["copyrightId"], row["copyrightID"])
+            title = text(row["songName"], row["name"])
+            artist = text(row["singerName"], names(row["singers"]))
+            album = text(row["albumName"])
+            duration = seconds(row["duration"] ?? row["length"])
+            if duration > 86_400 { duration /= 1000 }
+            cover = text(row["img"], row["cover"], row["largePic"])
+            extra = ["copyrightID": id, "songID": text(row["songId"]), "contentID": text(row["contentId"])]
+        default:
+            return nil
+        }
+        title = clean(title)
+        guard !id.isEmpty, id != "0", !title.isEmpty else { return nil }
+        var track = Track(title: title, artist: clean(artist), album: clean(album),
+                          filename: "", duration: duration)
+        let genre = text(row["genreName"], row["styleName"])
+        track.genre = genre.isEmpty ? nil : clean(genre)
+        track.online = OnlineSong(source: source, songID: id, cover: imageURL(cover),
+                                  extra: extra.filter { !$0.value.isEmpty })
+        return track
+    }
+
+    private static func object(_ value: Any?) -> Object { value as? Object ?? [:] }
+
+    private static func text(_ values: Any?...) -> String {
+        for value in values {
+            if let value = value as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            } else if let number = value as? NSNumber {
+                return number.stringValue
+            }
+        }
+        return ""
+    }
+
+    private static func names(_ value: Any?) -> String {
+        (value as? [Object] ?? []).map { text($0["name"], $0["singerName"]) }
+            .filter { !$0.isEmpty }.joined(separator: " / ")
+    }
+
+    private static func seconds(_ value: Any?) -> Double {
+        let parts = text(value).split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return 0 }
+        var time = 0.0
+        for part in parts {
+            guard let number = Double(part), number.isFinite, number >= 0 else { return 0 }
+            time = time * 60 + number
+        }
+        return time
+    }
+
+    private static func clean(_ value: String) -> String {
+        value.replacingOccurrences(of: #"</?(?:em|b|emphasis)(?:\s[^>]*)?>"#, with: "",
+                                    options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func imageURL(_ raw: String) -> String? {
+        let value = raw.hasPrefix("//") ? "https:" + raw : raw
+        guard var parts = URLComponents(string: value), parts.host != nil,
+              parts.user == nil, parts.password == nil,
+              parts.scheme == "https" || parts.scheme == "http" else { return nil }
+        parts.scheme = "https"
+        return parts.url?.absoluteString
+    }
+}
+
+/// Qishui returns a continuation token instead of accepting a page number.
+/// Keep only recent continuations in memory, separate from the saved music library.
+private actor SearchCursors {
+    private var pages: [(term: String, page: Int, cursor: String)] = []
+
+    func get(_ term: String, page: Int) -> String? {
+        pages.first { $0.term == term && $0.page == page }?.cursor
+    }
+
+    func save(_ cursor: String, for term: String, page: Int) {
+        pages.removeAll { $0.term == term && $0.page >= page }
+        if pages.count >= 32 { pages.removeFirst() }
+        pages.append((term, page, cursor))
+    }
+}

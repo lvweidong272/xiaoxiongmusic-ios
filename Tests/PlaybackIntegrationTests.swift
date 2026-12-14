@@ -114,4 +114,71 @@ final class PlaybackIntegrationTests: XCTestCase {
         XCTAssertFalse(engine.isPlaying)
         XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution, engine.waveformError ?? "Waveform pending")
     }
+
+    @MainActor
+    func testPausedStreamCanAcceptLocalWaveformAndMetadataWithoutConnecting() async throws {
+        let remote = try XCTUnwrap(URL(string: "https://example.invalid/song.caf"))
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        try writeFixture(at: copy)
+        let track = Track(title: "Stream", artist: "", album: "", filename: copy.lastPathComponent, duration: 0)
+        let other = Track(title: "Other", artist: "", album: "", filename: "other.caf", duration: 8)
+        let engine = PlayerEngine()
+        defer {
+            engine.stop()
+            engine.removeWaveformCache(for: track)
+            try? FileManager.default.removeItem(at: copy)
+        }
+        var transitions = [Bool]()
+        engine.onPlaybackChange = { transitions.append($0) }
+        engine.play(track, url: remote, startAt: 0.5, autoplay: false)
+        engine.seek(to: 1.25)
+        engine.supplyWaveform(for: other, url: copy)
+        engine.supplyWaveform(for: track, url: remote)
+        engine.refreshMetadata(other)
+        XCTAssertEqual(engine.current, track)
+        XCTAssertTrue(engine.waveform.isEmpty)
+        var enriched = track
+        enriched.artist = "歌手"
+        enriched.duration = 2
+        engine.refreshMetadata(enriched)
+        engine.supplyWaveform(for: track, url: copy)
+        try await waitForOpen(engine)
+        XCTAssertEqual(engine.current, enriched)
+        XCTAssertEqual(engine.duration, 2)
+        XCTAssertEqual(engine.elapsed, 1.25)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.wantsPlayback)
+        XCTAssertFalse(engine.isLoading)
+        XCTAssertNil(engine.errorMessage)
+        XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution, engine.waveformError ?? "Waveform pending")
+        XCTAssertTrue(transitions.isEmpty)
+
+        // Replace the selection before the pending decode can publish a result.
+        engine.supplyWaveform(for: track, url: copy)
+        engine.play(other, url: remote, startAt: 3, autoplay: false)
+        engine.refreshMetadata(enriched)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(engine.current, other)
+        XCTAssertEqual(engine.elapsed, 3)
+        XCTAssertEqual(engine.duration, 8)
+        XCTAssertTrue(engine.waveform.isEmpty)
+        XCTAssertNil(engine.waveformError)
+    }
+
+    @MainActor
+    func testInsecureURLDoesNotStartPlaybackOrNetworkRetries() throws {
+        let engine = PlayerEngine()
+        defer { engine.stop() }
+        let url = try XCTUnwrap(URL(string: "http://example.invalid/music.mp3"))
+        let track = Track(title: "Test", artist: "", album: "", filename: "music.mp3", duration: 0)
+        engine.onStreamFailure = { _, _, _ in XCTFail("Invalid URLs must not enter network recovery") }
+        engine.play(track, url: url)
+        XCTAssertNotNil(engine.errorMessage)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertFalse(engine.wantsPlayback)
+        XCTAssertFalse(engine.isLoading)
+        engine.resume()
+        XCTAssertNotNil(engine.errorMessage)
+        XCTAssertFalse(engine.wantsPlayback)
+    }
 }

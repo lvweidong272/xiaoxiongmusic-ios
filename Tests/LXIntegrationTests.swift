@@ -1,0 +1,162 @@
+import Foundation
+import XCTest
+@testable import BearMusic
+
+final class LXIntegrationTests: XCTestCase {
+    // Entirely synthetic. Both DNS and HTTP are injected so these tests never contact a music service.
+    private static let sample = #"""
+        /**
+         * @name 小熊测试
+         * @version 1.2
+         */
+        const { on, send, request, env, EVENT_NAMES, currentScriptInfo, utils } = globalThis.lx;
+        if (env !== 'mobile' || currentScriptInfo.name !== '小熊测试' || currentScriptInfo.version !== '1.2')
+            throw Error('metadata');
+        if (typeof document !== 'undefined' || typeof fetch !== 'undefined' || typeof webkit !== 'undefined')
+            throw Error('unexpected host access');
+        if (utils.buffer.bufToString(utils.buffer.from('e4b8ad', 'hex')) !== '中') throw Error('buffer');
+        on(EVENT_NAMES.request, async ({ source, action, info }) => {
+            const song = info.musicInfo;
+            if (song.songmid !== '42' || song.name !== '下雨天' || song.albumId !== '88' ||
+                song.singer !== '小熊' || song.interval !== '03:07' || source !== 'kw') throw Error('metadata');
+            if (JSON.stringify(song).includes('private-marker')) throw Error('private data');
+            if (action === 'lyric') return { lyric: '[00:01.20]下雨天' };
+            return new Promise((resolve, reject) => {
+                request('https://api.example.test/resolve', {
+                    method: 'POST', form: { id: song.songmid, type: info.type }
+                }, (error, response, body) => {
+                    if (error || response.statusCode !== 200 || response.body !== body ||
+                        response.headers['set-cookie']) return reject(Error('request'));
+                    resolve(body.url);
+                });
+            });
+        });
+        setTimeout(() => send(EVENT_NAMES.inited, { sources: {
+            kw: { type: 'music', actions: ['musicUrl'], qualitys: ['320k', '128k', '320k', 'bad'] },
+            tx: { type: 'music', actions: ['musicUrl'], qualitys: ['flac24bit'] },
+            local: { type: 'music', actions: ['musicUrl'], qualitys: [] }
+        }}), 5);
+        """#
+
+    private static let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.test") }, send: { request in
+        XCTAssertEqual(request.url?.absoluteString, "https://api.example.test/resolve")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.httpBody, Data("id=42&type=320k".utf8))
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        return LXResponse(statusCode: 200, headers: ["content-type": "application/json", "set-cookie": "ignored"],
+                          body: #"{"url":"https://audio.example.test/42.mp3"}"#)
+    })
+
+    private var track: Track {
+        var item = Track(title: "下雨天", artist: "小熊", album: "样例", filename: "private-marker", duration: 187.3)
+        item.online = OnlineSong(source: "kw", songID: "42", url: "private-marker",
+                                 extra: ["albumID": "88", "other": "private-marker"])
+        return item
+    }
+
+    @MainActor
+    func testInstallResolveLyricsRollbackAndRemove() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = LXSource(directory: directory, transport: Self.transport)
+        try await source.install(Self.sample)
+        XCTAssertEqual(source.name, "小熊测试")
+        XCTAssertEqual(source.sources, ["kw": ["320k", "128k"], "tx": ["flac24bit"]])
+        do {
+            try await source.install("/** @name Broken */\nthrow Error('script error')")
+            XCTFail("A failed script must not replace the installed source")
+        } catch LXError.failed {}
+        XCTAssertEqual(source.name, "小熊测试")
+        let restored = LXSource(directory: directory, transport: Self.transport)
+        XCTAssertEqual(restored.sources, source.sources)
+        let url = try await restored.resolve(track, quality: "320k")
+        XCTAssertEqual(url.absoluteString, "https://audio.example.test/42.mp3")
+        let lyrics = try await restored.lyrics(track)
+        XCTAssertEqual(lyrics, "[00:01.20]下雨天")
+        do {
+            _ = try await restored.resolve(track, quality: "flac")
+            XCTFail("Unsupported quality was accepted")
+        } catch LXError.quality {}
+        restored.remove()
+        XCTAssertNil(LXSource(directory: directory, transport: Self.transport).name)
+    }
+
+    @MainActor
+    func testUnsafePlaybackResultAndInvalidManifest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = LXSource(directory: directory, transport: Self.transport)
+        try await source.install(Self.sample + "\nlx.on(lx.EVENT_NAMES.request, async () => 'file:///local.mp3')")
+        do {
+            _ = try await source.resolve(track, quality: "320k")
+            XCTFail("The script must never choose a local file")
+        } catch LXError.blocked {}
+        do {
+            try await source.install("/** @name Empty */\nlx.send(lx.EVENT_NAMES.inited, {sources:{}})")
+            XCTFail("An empty source must not replace the existing source")
+        } catch LXError.incompatible {}
+        XCTAssertEqual(source.name, "小熊测试")
+    }
+
+    @MainActor
+    func testUnresponsiveScriptAndCancellationAreBounded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = LXSource(directory: directory, timeout: .seconds(2), transport: Self.transport)
+        do {
+            try await source.install("/** @name Busy */\nwhile (true) {}")
+            XCTFail("A script must initialize before the deadline")
+        } catch LXError.timeout {}
+        let pending = Task { try await source.install("/** @name Pending */\nsetTimeout(() => {}, 9000)") }
+        try await Task.sleep(for: .milliseconds(80))
+        pending.cancel()
+        do {
+            try await pending.value
+            XCTFail("Cancelled installation succeeded")
+        } catch is CancellationError {}
+        XCTAssertNil(source.name)
+    }
+
+    func testRestrictedDestinationsAndRedirects() async throws {
+        let transport = LXTransport(isPublicHost: { $0 != "private.example.test" }, send: { _ in
+            LXResponse(statusCode: 302, headers: ["location": "https://private.example.test/"], body: "")
+        })
+        for text in ["file:///private/file", "http://audio.example.test/", "https://user@audio.example.test/",
+                     "https://localhost/", "https://test.local/", "https://127.0.0.1/", "https://[::1]/",
+                     "https://2130706433/", "https://private.example.test/", "https://bad.test./"] {
+            do {
+                _ = try await transport.checkedURL(text)
+                XCTFail("Accepted \(text)")
+            } catch LXError.blocked {}
+        }
+        for headers in [[:], ["Cookie": "test"], ["Authorization": "test"], ["Host": "test"]] {
+            do {
+                _ = try await transport.perform(LXRequest(url: "https://api.example.test/", method: "GET",
+                                                         headers: headers, body: nil, timeout: 500))
+                XCTFail("The request should have been blocked")
+            } catch LXError.blocked {}
+        }
+        for bytes: [UInt8] in [[127, 0, 0, 1], [10, 1, 2, 3], [172, 31, 0, 1], [192, 168, 1, 2],
+                               [169, 254, 1, 1], [100, 64, 0, 1], Array(repeating: 0, count: 15) + [1],
+                               [0, 100, 255, 155] + Array(repeating: 0, count: 8) + [10, 0, 0, 1]] {
+            XCTAssertFalse(LXTransport.publicAddress(bytes))
+        }
+        XCTAssertTrue(LXTransport.publicAddress([8, 8, 8, 8]))
+    }
+
+    func testRejectsInvalidScriptsAndBuildsPlatformMetadata() throws {
+        XCTAssertThrowsError(try LXDefinition(script: "/* no name */"))
+        XCTAssertThrowsError(try LXDefinition(script: "/** @name large */" + String(repeating: " ", count: 1_048_576)))
+        var definition = try LXDefinition(script: Self.sample)
+        for (source, key) in [("tx", "strMediaMid"), ("mg", "copyrightId"), ("kg", "hash"), ("wy", "songmid")] {
+            definition.sources[source] = ["128k"]
+            var item = track
+            item.online = OnlineSong(source: source, songID: "42", extra: ["mediaMID": "42"])
+            let request = try definition.request(for: item, quality: "128k")
+            let info = try XCTUnwrap(request["info"] as? [String: Any])
+            let song = try XCTUnwrap(info["musicInfo"] as? [String: Any])
+            XCTAssertEqual(song[key] as? String, "42")
+            XCTAssertEqual(info["type"] as? String, "128k")
+        }
+    }
+}

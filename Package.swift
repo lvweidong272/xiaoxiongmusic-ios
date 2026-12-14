@@ -12,16 +12,19 @@ let package = Package(
             exclude: [
                 "BearMusicApp.swift", "Assets.xcassets", "Car", "Resources", "Services", "Views",
                 "Playback/PlayerEngine.swift", "Playback/NowPlayingController.swift",
-                "Playback/WaveformStore.swift"
+                "Playback/WaveformStore.swift", "Playback/StreamPlayer.swift", "LaunchScreen.storyboard"
             ],
-            sources: ["Core", "Playback/WaveformEnvelope.swift"]
+            sources: ["Core", "Playback/WaveformEnvelope.swift", "Playback/StreamPolicy.swift"]
         ),
         .testTarget(
             name: "BearCoreTests",
             dependencies: ["BearCore"],
             path: "Tests",
-            exclude: ["PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift"],
-            sources: ["Core", "WaveformTests.swift"]
+            exclude: [
+                "PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift",
+                "AudioCacheTests.swift", "MetadataTests.swift", "LXIntegrationTests.swift"
+            ],
+            sources: ["Core", "WaveformTests.swift", "StreamTests.swift"]
         )
     ]
 )

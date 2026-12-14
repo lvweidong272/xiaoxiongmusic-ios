@@ -1,0 +1,143 @@
+import Foundation
+import Network
+import Combine
+
+struct ResolvedAudio: Sendable {
+    let url: URL
+    let quality: String
+    let source: String
+    let cached: Bool
+    var label: String {
+        let name = SoundQuality(rawValue: quality)?.name ?? "源端音质"
+        return cached ? "\(name) · 缓存" : name
+    }
+}
+
+@MainActor
+final class Connection: ObservableObject {
+    private let monitor = NWPathMonitor()
+    @Published private(set) var offline = false
+    @Published private(set) var constrained = false
+    @Published private(set) var mobile = false
+
+    init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.offline = path.status == .unsatisfied
+                self?.constrained = path.isConstrained
+                self?.mobile = path.isExpensive
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "BearMusic.network"))
+    }
+
+    deinit { monitor.cancel() }
+}
+
+@MainActor
+enum PlaybackResolver {
+    enum Failure: LocalizedError {
+        case noSource, access, offline, invalid, unavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .noSource: return "这条线路已关闭。请在音源设置中启用，或换个版本。"
+            case .access: return "未取得可播地址。请改选版本，或在音源设置中导入支持这条线路的 LX 脚本。"
+            case .offline: return "网络不可用，这首歌还没有缓存。可播放已缓存或本地歌曲。"
+            case .invalid: return "返回的地址不是可播放的 HTTPS 音频。"
+            case .unavailable: return "这首歌暂时无法播放。"
+            }
+        }
+    }
+
+    static func find(_ track: Track, config: SourceConfig, lx: LXSource,
+                     constrained: Bool, offline: Bool, ignoring badURL: URL? = nil) async throws -> ResolvedAudio {
+        guard let original = track.online else { throw Failure.invalid }
+        let active = config.active
+        let supported = active.first { $0.id == original.source }
+        let levels = config.quality.levels(constrained: constrained, supported: supported?.levels ?? [])
+        if config.cacheMB > 0 {
+            let candidates = offline ? ["hires", "lossless", "exhigh", "standard", "native"] :
+                [levels[0].rawValue] + (config.quality == .auto ? ["standard", "native"] : [])
+            for level in candidates {
+                if let file = await AudioCache.shared.cached(track.id, level: level), file != badURL {
+                    return ResolvedAudio(url: file, quality: level, source: original.source, cached: true)
+                }
+            }
+        }
+        guard !offline else { throw Failure.offline }
+        guard supported != nil else { throw Failure.noSource }
+        if let result = try await direct(track, levels: levels, lx: lx, badURL: badURL) { return result }
+        // Only switch editions when title, artist and running time all match.
+        let alternatives = active.map(\.id).filter {
+            $0 != original.source && ($0 == "wy" || lx.sources[$0] != nil)
+        }.sorted { ($0 == "wy" ? 0 : 1) < ($1 == "wy" ? 0 : 1) }
+        for source in alternatives.prefix(2) {
+            try Task.checkCancellation()
+            guard let songs = try? await CatalogSearch.search("\(track.title) \(track.artist)", source: source),
+                  let exact = songs.first(where: { SongMatch.sameRecording(track, $0) }) else { continue }
+            if let result = try await direct(exact, levels: levels, lx: lx, badURL: badURL) { return result }
+        }
+        try Task.checkCancellation()
+        throw Failure.access
+    }
+
+    private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource,
+                               badURL: URL?) async throws -> ResolvedAudio? {
+        guard let song = track.online else { return nil }
+        if let allowed = lx.sources[song.source] {
+            let available = levels.filter { allowed.contains($0.lx) }
+            for option in available.prefix(2) {
+                try Task.checkCancellation()
+                if let url = try? await lx.resolve(track, quality: option.lx), url != badURL,
+                   let actual = await probe(url) {
+                    return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        let directURL: URL?
+        if let url = song.url {
+            directURL = try? await LXTransport.live.checkedURL(url)
+        } else if song.source == "wy", song.songID.allSatisfy(\.isNumber), !song.songID.isEmpty {
+            directURL = URL(string: "https://music.163.com/song/media/outer/url?id=\(song.songID).mp3")
+        } else {
+            directURL = nil
+        }
+        if let directURL, let actual = await probe(directURL), actual != badURL {
+            return ResolvedAudio(url: actual, quality: "native", source: song.source, cached: false)
+        }
+        return nil
+    }
+
+    /// Read only a few bytes even when the origin ignores Range. A web error
+    /// or a premium redirect must not enter the player or the warm queue.
+    static func probe(_ url: URL) async -> URL? {
+        guard url.scheme == "https", url.host != nil, !Task.isCancelled else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        request.httpShouldHandleCookies = false
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (bytes, raw) = try await session.bytes(for: request)
+            guard let response = raw as? HTTPURLResponse, [200, 206].contains(response.statusCode),
+                  let target = raw.url, target.scheme == "https",
+                  let host = target.host, LXTransport.validHost(host) else { return nil }
+            var header: [UInt8] = []
+            for try await byte in bytes {
+                header.append(byte)
+                if header.count == 16 { break }
+            }
+            guard header.count >= 8 else { return nil }
+            let start = String(decoding: header.prefix(4), as: UTF8.self)
+            let mime = raw.mimeType?.lowercased() ?? ""
+            let media = start.hasPrefix("ID3") || start == "fLaC" || start == "RIFF" ||
+                start == "FORM" || start == "OggS" || start == "caff" ||
+                String(decoding: header[4..<8], as: UTF8.self) == "ftyp" ||
+                (header[0] == 0xff && header[1] & 0xe0 == 0xe0) || start == "#EXT"
+            guard media, !mime.contains("html"), !mime.contains("json") else { return nil }
+            return target
+        } catch { return nil }
+    }
+}

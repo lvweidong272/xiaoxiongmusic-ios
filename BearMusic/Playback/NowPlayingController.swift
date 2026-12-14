@@ -39,9 +39,10 @@ final class NowPlayingController {
         command.isEnabled = true
     }
 
-    func update(track: Track, elapsed: Double, duration: Double, isPlaying: Bool) {
+    func update(track: Track, elapsed: Double, duration: Double, isPlaying: Bool,
+                refreshMetadata: Bool = false) {
         guard !commands.isEmpty else { return }
-        if trackID != track.id {
+        if trackID != track.id || refreshMetadata {
             trackID = track.id
             info = [
                 MPMediaItemPropertyTitle: track.title,
@@ -53,7 +54,11 @@ final class NowPlayingController {
             loadArtwork(for: track)
         }
         // iOS extrapolates elapsed time from the rate between transport events.
-        info[MPMediaItemPropertyPlaybackDuration] = duration
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        } else {
+            info.removeValue(forKey: MPMediaItemPropertyPlaybackDuration)
+        }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -69,7 +74,7 @@ final class NowPlayingController {
     }
 
     private func installArtwork(_ data: Data, for id: UUID) {
-        guard trackID == id, let image = UIImage(data: data) else { return }
+        guard !Task.isCancelled, trackID == id, let image = UIImage(data: data) else { return }
         info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { @Sendable size in
             guard size.width > 0, size.height > 0 else { return image }
             return image.preparingThumbnail(of: size) ?? image

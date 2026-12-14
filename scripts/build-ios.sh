@@ -103,5 +103,19 @@ mkdir "$stage/Payload"
 ditto "$app" "$stage/Payload/BearMusic.app"
 ditto -c -k --norsrc --keepParent "$stage/Payload" "$stage/$ipa"
 unzip -tq "$stage/$ipa"
+# Check the device payload itself. A simulator build can have different launch resources.
+python3 - "$stage/$ipa" <<'PY'
+import plistlib, sys, zipfile
+
+app = "Payload/BearMusic.app/"
+with zipfile.ZipFile(sys.argv[1]) as ipa:
+    info = plistlib.loads(ipa.read(app + "Info.plist"))
+    other = {"UILaunchScreen", "UILaunchScreens", "UILaunchStoryboards", "UILaunchImages"}
+    if info.get("UILaunchStoryboardName") != "LaunchScreen" or other.intersection(info):
+        sys.exit("Expected one launch storyboard named LaunchScreen in the device Info.plist")
+    bundles = (app + "LaunchScreen.storyboardc/", app + "Base.lproj/LaunchScreen.storyboardc/")
+    if not any(item.filename.startswith(bundles) and item.file_size > 0 for item in ipa.infolist()):
+        sys.exit("Missing compiled LaunchScreen.storyboardc in the device IPA")
+PY
 mv "$stage/$ipa" "$output/"
 shasum -a 256 "$output/$ipa"

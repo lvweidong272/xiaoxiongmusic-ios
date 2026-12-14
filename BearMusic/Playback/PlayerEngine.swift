@@ -18,12 +18,14 @@ private struct OpenedAudio: @unchecked Sendable {
 private final class AudioItem {
     let id: UUID
     let url: URL
+    let stream: StreamPlayer?
     var player: AVAudioPlayer?
     var task: Task<Void, Never>?
 
     init(_ track: Track, url: URL) {
         id = track.id
         self.url = url
+        stream = StreamPolicy.accepts(url) ? StreamPlayer(url: url) : nil
     }
 
     func matches(_ track: Track, _ url: URL) -> Bool {
@@ -42,12 +44,14 @@ final class PlayerEngine: NSObject, ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var waveform: [Float] = []
+    @Published private(set) var wantsPlayback = false
     private(set) var waveformError: String?
 
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onEnded: (() -> Void)?
     var onPlaybackChange: ((Bool) -> Void)?
+    var onStreamFailure: ((Track, URL, Double) -> Void)?
 
     private let session = AVAudioSession.sharedInstance()
     private let controls = NowPlayingController()
@@ -58,7 +62,6 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var timer: AnyCancellable?
     private var notifications = Set<AnyCancellable>()
     private var sessionActive = false
-    private var wantsPlayback = false
     private var resumeAfterInterruption = false
 
     override init() {
@@ -80,7 +83,7 @@ final class PlayerEngine: NSObject, ObservableObject {
             item = AudioItem(track, url: url)
         }
 
-        let reuseWaveform = active?.matches(track, url) == true && !waveform.isEmpty
+        let reuseWaveform = active?.id == track.id && !waveform.isEmpty
         retireCurrent()
         active = item
         current = track
@@ -89,15 +92,24 @@ final class PlayerEngine: NSObject, ObservableObject {
         resumeAfterInterruption = false
         duration = track.duration.isFinite ? max(0, track.duration) : 0
         elapsed = bounded(startAt)
-        isLoading = item.player == nil
+        isLoading = item.stream == nil ? item.player == nil : autoplay
         waveformError = nil
         if !reuseWaveform { waveform = [] }
         if !autoplay { deactivateSession() }
-        if let player = item.player {
+        if let stream = item.stream {
+            if autoplay {
+                start(stream)
+            } else {
+                stream.pause()
+                updateNowPlaying()
+            }
+        } else if let player = item.player {
             install(player)
-        } else {
+        } else if item.url.isFileURL {
             updateNowPlaying()
             if item.task == nil { open(item) }
+        } else {
+            fail("仅支持本地音频或 HTTPS 音频直链。")
         }
     }
 
@@ -110,8 +122,12 @@ final class PlayerEngine: NSObject, ObservableObject {
         resumeAfterInterruption = false
         wantsPlayback = true
         errorMessage = nil
-        if let player = active.player {
+        if let stream = active.stream {
+            start(stream)
+        } else if let player = active.player {
             start(player)
+        } else if !active.url.isFileURL {
+            fail("仅支持本地音频或 HTTPS 音频直链。")
         } else if active.task == nil {
             // Retry a file that was temporarily unavailable.
             isLoading = true
@@ -131,7 +147,14 @@ final class PlayerEngine: NSObject, ObservableObject {
         guard active != nil, seconds.isFinite else { return }
         // During an asynchronous open, install() applies the latest position.
         elapsed = bounded(seconds)
-        if let player = active?.player {
+        if let stream = active?.stream {
+            if wantsPlayback, duration > 0, elapsed >= duration {
+                stream.cancel()
+                completePlayback()
+                return
+            }
+            if wantsPlayback { stream.seek(to: elapsed) }
+        } else if let player = active?.player {
             if isPlaying && elapsed >= duration {
                 player.stop()
                 finish(player, successfully: true)
@@ -165,19 +188,37 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func clearError() { errorMessage = nil }
 
+    /// Artwork and tags may finish loading after the audio has started.
+    func refreshMetadata(_ track: Track) {
+        guard current?.id == track.id else { return }
+        current = track
+        if duration == 0, let known = StreamPolicy.validDuration(track.duration) {
+            duration = known
+            elapsed = bounded(elapsed)
+        }
+        updateNowPlaying(refreshMetadata: true)
+    }
+
+    /// Decode the completed local copy without replacing an in-flight stream.
+    func supplyWaveform(for track: Track, url: URL) {
+        guard url.isFileURL, let active, active.id == track.id else { return }
+        loadWaveform(for: active, url: url)
+    }
+
     func preload(_ track: Track, url: URL) {
         guard next?.matches(track, url) != true else { return }
         cancelPreload()
-        guard url.isFileURL, active?.matches(track, url) != true else { return }
+        guard url.isFileURL || StreamPolicy.accepts(url), active?.id != track.id else { return }
         let item = AudioItem(track, url: url)
         next = item
         // A manual skip may promote this decoder immediately, before it opens.
-        open(item)
+        if item.stream != nil { warmNextIfPlaying() } else { open(item) }
     }
 
     func cancelPreload() {
         next?.task?.cancel()
         next?.player?.stop()
+        next?.stream?.cancel()
         next = nil
     }
 
@@ -189,12 +230,12 @@ final class PlayerEngine: NSObject, ObservableObject {
         Task { [waveforms] in await waveforms.remove(track.id) }
     }
 
-    private func loadWaveform(for item: AudioItem) {
+    private func loadWaveform(for item: AudioItem, url: URL) {
         waveformTask?.cancel()
         waveformError = nil
         waveformTask = Task(priority: .userInitiated) { [weak self, waveforms] in
             do {
-                let samples = try await waveforms.samples(for: item.id, at: item.url)
+                let samples = try await waveforms.samples(for: item.id, at: url)
                 guard !Task.isCancelled, let self, self.active === item else { return }
                 self.waveform = samples
                 if samples.isEmpty { self.waveformError = "No PCM frames" }
@@ -234,8 +275,9 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func warmNextIfPlaying() {
         // prepareToPlay activates an audio session even without play().
-        guard isPlaying, sessionActive, let player = next?.player else { return }
-        if !player.prepareToPlay() { cancelPreload() }
+        guard isPlaying, sessionActive else { return }
+        if let player = next?.player, !player.prepareToPlay() { cancelPreload() }
+        next?.stream?.preload()
     }
 
     private func install(_ player: AVAudioPlayer) {
@@ -245,7 +287,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         isLoading = false
         // Only analyze a file after the active decoder has opened it. A retry
         // uses this same path and never races an earlier failed analysis.
-        if waveform.isEmpty, let active { loadWaveform(for: active) }
+        if waveform.isEmpty, let active { loadWaveform(for: active, url: active.url) }
         if wantsPlayback {
             start(player)
         } else {
@@ -254,17 +296,59 @@ final class PlayerEngine: NSObject, ObservableObject {
         }
     }
 
-    private func start(_ player: AVAudioPlayer) {
+    private func activateSession() -> Bool {
         do {
             if !sessionActive {
                 try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
                 try session.setActive(true)
                 sessionActive = true
             }
+            return true
         } catch {
             fail("暂时无法启用音频输出，请稍后重试。")
-            return
+            return false
         }
+    }
+
+    private func start(_ stream: StreamPlayer) {
+        guard activateSession() else { return }
+        if duration > 0, elapsed >= duration { elapsed = 0 }
+        isLoading = true
+        controls.connect(to: self)
+        updateNowPlaying()
+        stream.start(at: elapsed, duration: duration) { [weak self, weak stream] event in
+            guard let self, let stream, self.active?.stream === stream, self.wantsPlayback else { return }
+            switch event {
+            case .buffering:
+                self.elapsed = self.bounded(stream.position())
+                self.isLoading = true
+                self.setPlaying(false)
+            case .playing:
+                self.elapsed = self.bounded(stream.position())
+                self.isLoading = false
+                let started = !self.isPlaying
+                self.setPlaying(true)
+                if started { self.warmNextIfPlaying() }
+            case .duration(let seconds):
+                self.duration = seconds
+                self.elapsed = self.bounded(self.elapsed)
+            case .ended:
+                if self.duration == 0 { self.duration = stream.position() }
+                self.completePlayback()
+                return
+            case .failed:
+                guard let track = self.current, let url = self.active?.url else { return }
+                self.elapsed = self.bounded(stream.position())
+                self.fail("播放连接已中断，请检查网络或刷新歌曲地址。")
+                self.onStreamFailure?(track, url, self.elapsed)
+                return
+            }
+            self.updateNowPlaying()
+        }
+    }
+
+    private func start(_ player: AVAudioPlayer) {
+        guard activateSession() else { return }
 
         if elapsed >= duration { elapsed = 0 }
         player.currentTime = elapsed
@@ -284,7 +368,12 @@ final class PlayerEngine: NSObject, ObservableObject {
             fail("音频播放意外中止，请检查文件。")
             return
         }
+        completePlayback()
+    }
+
+    private func completePlayback() {
         wantsPlayback = false
+        isLoading = false
         elapsed = duration
         setPlaying(false)
         updateNowPlaying()
@@ -311,6 +400,11 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     private func capturePositionAndStop() {
+        if let stream = active?.stream {
+            if isPlaying || isLoading { elapsed = bounded(stream.position()) }
+            stream.pause()
+            isLoading = false
+        }
         if let player = active?.player {
             if isPlaying { elapsed = bounded(player.currentTime) }
             // stop releases the hardware. start() restores the captured position.
@@ -325,6 +419,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         active?.task?.cancel()
         active?.player?.delegate = nil
         capturePositionAndStop()
+        active?.stream?.cancel()
         active = nil
     }
 
@@ -335,8 +430,12 @@ final class PlayerEngine: NSObject, ObservableObject {
             timer = Timer.publish(every: 0.2, on: .main, in: .common)
                 .autoconnect()
                 .sink { [weak self] _ in
-                    guard let self, let player = self.active?.player, player.isPlaying else { return }
-                    self.elapsed = self.bounded(player.currentTime)
+                    guard let self else { return }
+                    if let player = self.active?.player, player.isPlaying {
+                        self.elapsed = self.bounded(player.currentTime)
+                    } else if let stream = self.active?.stream {
+                        self.elapsed = self.bounded(stream.position())
+                    }
                 }
         } else {
             timer = nil
@@ -344,13 +443,15 @@ final class PlayerEngine: NSObject, ObservableObject {
         onPlaybackChange?(playing)
     }
 
-    private func updateNowPlaying() {
+    private func updateNowPlaying(refreshMetadata: Bool = false) {
         guard let current else { return }
-        controls.update(track: current, elapsed: elapsed, duration: duration, isPlaying: isPlaying)
+        controls.update(track: current, elapsed: elapsed, duration: duration, isPlaying: isPlaying,
+                        refreshMetadata: refreshMetadata)
     }
 
     private func deactivateSession() {
         next?.player?.stop()
+        next?.stream?.cancel()
         guard sessionActive else { return }
         sessionActive = false
         try? session.setActive(false, options: .notifyOthersOnDeactivation)

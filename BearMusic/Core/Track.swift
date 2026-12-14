@@ -8,6 +8,8 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
     let filename: String
     var duration: Double
     let addedAt: Date
+    var genre: String?
+    var online: OnlineSong?
 
     init(
         id: UUID = UUID(),
