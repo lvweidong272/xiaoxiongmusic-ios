@@ -69,9 +69,11 @@ enum PlaybackResolver {
         guard supported != nil else { throw Failure.noSource }
         if let result = try await direct(track, levels: levels, lx: lx, badURL: badURL) { return result }
         // Only switch editions when title, artist and running time all match.
-        let alternatives = active.map(\.id).filter {
-            $0 != original.source && ($0 == "wy" || lx.sources[$0] != nil)
-        }.sorted { ($0 == "wy" ? 0 : 1) < ($1 == "wy" ? 0 : 1) }
+        var alternatives = [String]()
+        for line in active where line.id != original.source {
+            if line.id == "wy" { alternatives.insert(line.id, at: 0) }
+            else if lx.sources[line.id] != nil { alternatives.append(line.id) }
+        }
         for source in alternatives.prefix(2) {
             try Task.checkCancellation()
             guard let songs = try? await CatalogSearch.search("\(track.title) \(track.artist)", source: source),
@@ -90,7 +92,7 @@ enum PlaybackResolver {
             for option in available.prefix(2) {
                 try Task.checkCancellation()
                 if let url = try? await lx.resolve(track, quality: option.lx), url != badURL,
-                   let actual = await probe(url) {
+                   let actual = await probe(url), actual != badURL {
                     return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
                 }
             }
@@ -112,16 +114,29 @@ enum PlaybackResolver {
 
     /// Read only a few bytes even when the origin ignores Range. A web error
     /// or a premium redirect must not enter the player or the warm queue.
-    static func probe(_ url: URL) async -> URL? {
+    static func probe(_ url: URL, redirects: Int = 3) async -> URL? {
         guard url.scheme == "https", url.host != nil, !Task.isCancelled else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
         request.httpShouldHandleCookies = false
-        let session = URLSession(configuration: .ephemeral)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: configuration, delegate: LXSessionDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {
             let (bytes, raw) = try await session.bytes(for: request)
-            guard let response = raw as? HTTPURLResponse, [200, 206].contains(response.statusCode),
+            guard let response = raw as? HTTPURLResponse else { return nil }
+            if [301, 302, 303, 307, 308].contains(response.statusCode) {
+                guard redirects > 0, let location = response.value(forHTTPHeaderField: "Location"),
+                      let candidate = StreamPolicy.secureRedirect(location, from: url),
+                      let next = try? await LXTransport.live.checkedURL(candidate.absoluteString) else { return nil }
+                session.invalidateAndCancel()
+                return await probe(next, redirects: redirects - 1)
+            }
+            guard [200, 206].contains(response.statusCode),
                   let target = raw.url, target.scheme == "https",
                   let host = target.host, LXTransport.validHost(host) else { return nil }
             var header: [UInt8] = []

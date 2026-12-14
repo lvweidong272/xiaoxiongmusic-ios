@@ -20,6 +20,22 @@ struct StreamPolicy {
         url.scheme?.lowercased() == "https" && url.host?.isEmpty == false
     }
 
+    // Do not follow plaintext redirects. Some public links still give out a
+    // legacy HTTP location for a CDN that also serves the same path over TLS.
+    static func secureRedirect(_ location: String, from origin: URL) -> URL? {
+        guard accepts(origin), !location.isEmpty, !location.contains("\\"),
+              let absolute = URL(string: location, relativeTo: origin)?.absoluteURL,
+              var parts = URLComponents(url: absolute, resolvingAgainstBaseURL: true),
+              parts.user == nil, parts.password == nil else { return nil }
+        if parts.scheme?.lowercased() == "http" {
+            guard parts.port == nil || parts.port == 80 else { return nil }
+            parts.scheme = "https"
+            parts.port = nil
+        }
+        guard let next = parts.url, accepts(next), next != origin else { return nil }
+        return next
+    }
+
     static func validDuration(_ seconds: Double) -> Double? {
         seconds.isFinite && seconds > 0 ? seconds : nil
     }

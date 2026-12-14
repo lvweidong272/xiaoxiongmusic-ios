@@ -6,6 +6,16 @@ import XCTest
 #endif
 
 final class StreamTests: XCTestCase {
+    func testCDNRedirectPreservesEscapesAndUpgradesBeforeNetworkRequest() throws {
+        let base = try XCTUnwrap(URL(string: "https://music.example.org/play?id=88"))
+        XCTAssertEqual(StreamPolicy.secureRedirect("http://media.example.org:80/a%2Fb.mp3?p=1%2B2", from: base)?.absoluteString,
+                       "https://media.example.org/a%2Fb.mp3?p=1%2B2")
+        XCTAssertEqual(StreamPolicy.secureRedirect("/song", from: base)?.absoluteString, "https://music.example.org/song")
+        for bad in ["", "http://media.example.org:123/a", "file:///a", "https://u:p@example.org/a", base.absoluteString] {
+            XCTAssertNil(StreamPolicy.secureRedirect(bad, from: base))
+        }
+    }
+
     func testDirectLinksRequireHTTPSAndAHost() throws {
         for url in ["https://example.test/music.mp3?expires=42", "HTTPS://example.test:8443/t"] {
             XCTAssertTrue(StreamPolicy.accepts(try XCTUnwrap(URL(string: url))))

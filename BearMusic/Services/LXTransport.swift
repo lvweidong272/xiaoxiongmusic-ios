@@ -167,7 +167,7 @@ struct LXTransport: Sendable {
     }
 }
 
-private final class LXSessionDelegate: NSObject, URLSessionTaskDelegate {
+final class LXSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
