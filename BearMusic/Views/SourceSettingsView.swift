@@ -266,6 +266,7 @@ struct SourceSettingsView: View {
                 note(store.settings.quality == .auto
                      ? "自动模式优先高品质，网络受限时改用标准音质。"
                      : "按所选音质优先播放，提供方没有该音质时尝试较低音质。")
+                note("音质选项用于支持分级的音源。固定直链显示「源端音质」，无法强制提高码率。")
                 Divider()
                 Toggle("智能预加载", isOn: binding(\.preload))
                 note("提前准备下一首歌，联网时可能额外消耗流量。")
@@ -307,7 +308,7 @@ struct SourceSettingsView: View {
                 } else {
                     ProgressView("正在计算占用空间").controlSize(.small)
                 }
-                note("关闭后停止新增缓存。清空缓存不会删除导入的本地音乐。")
+                note("非计费网络下连续播放后自动缓存，在「我的 → 已缓存」离线听。关闭后停止新增，清空不会删除本地音乐。iOS 可回收缓存。")
             }
         }
     }
@@ -492,7 +493,8 @@ private struct SourceLineRow: View {
                     Text("\(provider) · LX · \(names.joined(separator: " / "))")
                         .font(.caption).foregroundStyle(Color.polarMint)
                 } else {
-                    Text("\(provider) · 目录搜索").font(.caption).foregroundStyle(.secondary)
+                    Text(line.id == "wy" ? "\(provider) · 搜索与公开音频" : "\(provider) · 目录搜索")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if enabled, let status, !status.isEmpty {
                     Text(status).font(.caption.monospacedDigit()).foregroundStyle(Color.auroraLilac)

@@ -36,17 +36,18 @@ jobs:
             unset DEVELOPER_DIR
             echo "::notice::Using the runner's default Xcode"
           fi
-          if ! bash scripts/build-ios.sh 2>&1 | tee "$RUNNER_TEMP/xcode.log"; then
-            grep -Ei 'error:|failed \(|test session results|failed to|no compatible|unable to|Fixture check|Expected |Missing compiled' "$RUNNER_TEMP/xcode.log" \
-              | head -20 | cut -c1-450 | while IFS= read -r issue; do
-                echo "::error::${issue//%/%25}"
-              done
+          if ! bash scripts/build-ios.sh 2>&1 | tee "$RUNNER_TEMP/xcode.log" | awk '
+            /^Testing on iPhone|^Xcode [0-9]+\.[0-9]+$|^Fixture check|^\*\* .* SUCCEEDED \*\*/ {
+              gsub(/%/, "%25")
+              print "::notice::" substr($0,1,360)
+              fflush()
+            }
+            {print}
+          '; then
+            python3 scripts/report-ios.py "$RUNNER_TEMP/xcode.log" --failed
             exit 1
           fi
-          grep -E 'Testing on iPhone|Executed [0-9]+ tests, with|Xcode [0-9]+\.[0-9]+$|Fixture check' "$RUNNER_TEMP/xcode.log" \
-            | tail -22 | while IFS= read -r line; do
-              echo "::notice::${line//%/%25}"
-            done || true
+          python3 scripts/report-ios.py "$RUNNER_TEMP/xcode.log"
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

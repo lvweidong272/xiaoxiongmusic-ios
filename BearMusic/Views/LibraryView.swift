@@ -23,7 +23,7 @@ struct LibraryView: View {
 }
 
 private enum LibrarySection: Hashable {
-    case home, queue, all, favorites, history, picks, disliked, playlist(UUID)
+    case home, queue, all, favorites, history, picks, disliked, downloaded, playlist(UUID)
 
     var title: String {
         switch self {
@@ -32,15 +32,17 @@ private enum LibrarySection: Hashable {
         case .all: return "全部歌曲"
         case .favorites: return "我喜欢"
         case .history: return "最近听过"
+        case .downloaded: return "已缓存"
         case .picks: return "为你推荐"
         case .disliked: return "不再推荐"
         case .playlist: return "歌单"
         }
     }
 
-    func content(_ library: MusicLibrary) -> (songs: [Track], reasons: [UUID: String]) {
+    func content(_ library: MusicLibrary, cachedIDs: Set<UUID>) -> (songs: [Track], reasons: [UUID: String]) {
         switch self {
-        case .home, .all: return (Array(library.tracks.reversed()), [:])
+        case .downloaded: return (library.tracks.reversed().filter { cachedIDs.contains($0.id) }, [:])
+        case .home, .all: return (Array(library.collection.reversed()), [:])
         case .queue:
             let tracks = Dictionary(uniqueKeysWithValues: library.tracks.map { ($0.id, $0) })
             return (library.queue.ids.compactMap { tracks[$0] }, [:])
@@ -160,6 +162,7 @@ private struct LibraryScreen: View {
         } message: { _ in
             Text("歌单里的歌曲会保留在曲库中。")
         }
+        .task { await store.refreshCache() }
         .libraryMessage(store, active: adding == nil && editor == nil)
     }
 
@@ -213,10 +216,11 @@ private struct LibraryScreen: View {
                          count: library.stats.values.filter { $0.lastPlayedAt != nil }.count)
             }
             HStack(spacing: 0) {
-                link(.all, icon: "music.note.list", count: library.tracks.count)
+                link(.all, icon: "music.note.list", count: library.collection.count)
                 Divider().frame(height: 20).padding(.horizontal, 14)
                 link(.picks, icon: "sparkles", count: nil)
             }
+            link(.downloaded, icon: "arrow.down.circle", count: store.cachedIDs.count)
             if library.stats.values.contains(where: \.isDisliked) {
                 link(.disliked, icon: "hand.thumbsdown", count: library.stats.values.filter(\.isDisliked).count)
             }
@@ -332,7 +336,7 @@ private struct LibraryScreen: View {
     }
 
     @ViewBuilder private var collection: some View {
-        let contents = section.content(store.library)
+        let contents = section.content(store.library, cachedIDs: store.cachedIDs)
         let songs = contents.songs.matching(search)
         HStack {
             if section == .queue {
@@ -477,6 +481,9 @@ private struct LibraryScreen: View {
         } else {
             switch section {
             case .history: ContentUnavailableView("播放过的歌会出现在这里", systemImage: "clock")
+            case .downloaded:
+                ContentUnavailableView("还没有缓存的歌曲", systemImage: "arrow.down.circle",
+                                       description: Text("在非计费网络正常收听时自动缓存。iOS 可能在空间不足时清理缓存。"))
             case .favorites: ContentUnavailableView("轻点爱心收藏喜欢的歌", systemImage: "heart")
             case .disliked: ContentUnavailableView("没有设为不再推荐的歌曲", systemImage: "hand.thumbsdown")
             default: ContentUnavailableView("还没有歌曲", systemImage: "music.note.list")
@@ -485,7 +492,7 @@ private struct LibraryScreen: View {
     }
 
     private func play(_ track: Track, in songs: [Track]) {
-        store.play(track, in: section == .queue ? nil : songs)
+        store.play(track, in: section == .queue ? nil : songs, cachedOnly: section == .downloaded)
         close()
     }
 

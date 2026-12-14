@@ -99,6 +99,26 @@ final class AudioCacheTests: XCTestCase {
         }
     }
 
+    func testResizingAndRemovingOnlyOneSong() async throws {
+        let cache = makeCache()
+        let first = UUID(), second = UUID()
+        let link = base.appendingPathComponent("song")
+        for level in ["native", "standard"] {
+            _ = try await cache.fetch(link, id: first, level: level, limitMB: 2)
+        }
+        _ = try await cache.fetch(link, id: second, level: "native", limitMB: 2)
+        let before = await cache.trackIDs()
+        XCTAssertEqual(before, [first, second])
+        try await cache.adjustLimit(1)
+        let size = await cache.sizeMB()
+        XCTAssertLessThanOrEqual(size, 1)
+        await cache.remove(first)
+        let after = await cache.trackIDs()
+        XCTAssertEqual(after, [second])
+        let file = await cache.cached(second, level: "native")
+        XCTAssertNotNil(file)
+    }
+
     func testDeduplicationOfflineLookupAndClear() async throws {
         let cache = makeCache()
         let id = UUID()
@@ -115,6 +135,8 @@ final class AudioCacheTests: XCTestCase {
         let reused = await other.cached(id, level: level)
         XCTAssertEqual(reused, first)
         let size = await other.sizeMB()
+        let ids = await other.trackIDs()
+        XCTAssertEqual(ids, [id])
         XCTAssertEqual(size, Double(CacheFixture.song.count) / 1_048_576, accuracy: 0.000001)
         let unrelated = directory.appendingPathComponent("imported-file")
         try Data([7]).write(to: unrelated)

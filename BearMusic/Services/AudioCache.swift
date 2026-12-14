@@ -97,6 +97,32 @@ actor AudioCache {
         entries().reduce(0.0) { $0 + Double($1.size) } / Double(Self.megabyte)
     }
 
+    func trackIDs() -> Set<UUID> {
+        Set(entries().compactMap { entry -> UUID? in
+            guard entry.size > 0 else { return nil }
+            return UUID(uuidString: String(entry.url.lastPathComponent.prefix(36)))
+        })
+    }
+
+    func adjustLimit(_ limitMB: Int) throws {
+        guard limitMB > 0 else { return }
+        capacity = min(limitMB, Int.max / Self.megabyte) * Self.megabyte
+        try makeRoom(for: 0)
+    }
+
+    func remove(_ id: UUID) {
+        let prefix = id.uuidString + "-"
+        for key in Array(pending.keys) where key.hasPrefix(prefix) {
+            guard let job = pending.removeValue(forKey: key) else { continue }
+            job.worker.cancel()
+            for waiter in job.waiters.values { waiter.resume(throwing: CancellationError()) }
+        }
+        for item in entries() where item.url.lastPathComponent.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: item.url)
+            recency.removeValue(forKey: item.url.lastPathComponent)
+        }
+    }
+
     func clear() {
         for download in pending.values {
             download.worker.cancel()

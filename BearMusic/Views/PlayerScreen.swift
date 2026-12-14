@@ -39,7 +39,7 @@ struct PlayerScreen: View {
             VStack(spacing: 0) {
                 header.frame(height: 48)
                 if let track {
-                    let fixed: CGFloat = compact ? 323 : 376
+                    let fixed: CGFloat = compact ? 342 : 398
                     let side = min(width - inset * 2, max(110, height - fixed))
                     Spacer(minLength: 4)
                     stage(track, side: side)

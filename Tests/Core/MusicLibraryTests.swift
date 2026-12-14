@@ -7,6 +7,29 @@ import XCTest
 #endif
 
 final class MusicLibraryTests: XCTestCase {
+    func testNewQueuesKeepTheSongsIUsedAndDropUnplayedSuggestions() throws {
+        var library = MusicLibrary()
+        let local = track("local")
+        var suggested = (0...3).map { track("online-\($0)") }
+        for i in suggested.indices {
+            suggested[i].queueOnly = true
+            suggested[i].online = OnlineSong(source: "wy", songID: String(i + 1))
+        }
+        library.add([local] + suggested)
+        library.select(local, in: [local] + suggested)
+        XCTAssertEqual(library.collection, [local])
+        library.advance()
+        XCTAssertEqual(library.current?.id, suggested[0].id)
+        library.toggleFavorite(suggested[1])
+        let playlist = try XCTUnwrap(library.createPlaylist("Keep"))
+        library.add(suggested[2], to: playlist.id)
+        library.select(local, in: [local])
+        XCTAssertEqual(library.collection.map(\.id), [local.id] + suggested.prefix(3).map(\.id))
+        XCTAssertNil(library.track(suggested[3].id))
+        XCTAssertEqual(library.tracks(in: playlist).map(\.id), [suggested[2].id])
+        XCTAssertTrue(library.isFavorite(suggested[1]))
+    }
+
     private func track(_ name: String) -> Track {
         Track(title: name, artist: "小熊", album: "", filename: name, duration: 180)
     }

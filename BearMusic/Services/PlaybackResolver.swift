@@ -82,8 +82,8 @@ enum PlaybackResolver {
         let active = config.active
         let supported = active.first { $0.id == original.source }
         let levels = config.quality.levels(constrained: constrained, supported: supported?.levels ?? [])
-        if config.cacheMB > 0 {
-            let candidates = offline ? ["hires", "lossless", "exhigh", "standard", "native"] :
+        if config.cacheMB > 0 || offline {
+            let candidates = offline ? [levels[0].rawValue, "hires", "lossless", "exhigh", "standard", "native"] :
                 [levels[0].rawValue] + (config.quality == .auto ? ["standard", "native"] : [])
             for level in candidates {
                 if let file = await AudioCache.shared.cached(track.id, level: level), file != badURL {

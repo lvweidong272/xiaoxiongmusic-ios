@@ -10,6 +10,8 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
     let addedAt: Date
     var genre: String?
     var online: OnlineSong?
+    /// An unplayed suggestion belongs to the active queue, not the listener's library.
+    var queueOnly: Bool?
 
     init(
         id: UUID = UUID(),

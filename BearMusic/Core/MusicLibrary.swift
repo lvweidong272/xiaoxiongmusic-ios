@@ -16,6 +16,13 @@ struct MusicLibrary: Codable, Equatable, Sendable {
     private(set) var totalListeningSeconds: Double = 0
 
     var current: Track? { track(queue.currentID) }
+    var collection: [Track] { tracks.filter { $0.queueOnly != true } }
+
+    private mutating func retainSong(_ id: UUID?) {
+        if let id, let index = tracks.firstIndex(where: { $0.id == id }), tracks[index].queueOnly == true {
+            tracks[index].queueOnly = nil
+        }
+    }
 
     var history: [Track] {
         tracks.compactMap { track in
@@ -51,6 +58,7 @@ struct MusicLibrary: Codable, Equatable, Sendable {
               let index = playlists.firstIndex(where: { $0.id == playlistID }),
               !playlists[index].trackIDs.contains(track.id) else { return }
         playlists[index].trackIDs.append(track.id)
+        retainSong(track.id)
     }
 
     mutating func remove(_ track: Track, from playlistID: UUID) {
@@ -75,6 +83,7 @@ struct MusicLibrary: Codable, Equatable, Sendable {
     mutating func update(_ track: Track) {
         guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { return }
         var updated = track
+        updated.queueOnly = nil
         if !updated.duration.isFinite || updated.duration < 0 { updated.duration = tracks[index].duration }
         tracks[index] = updated
         if queue.currentID == updated.id { remember(position, for: updated.id) }
@@ -87,11 +96,14 @@ struct MusicLibrary: Codable, Equatable, Sendable {
             let ids = collection.map(\.id).filter(available.contains)
             guard ids.contains(track.id) else { return }
             queue = PlaybackQueue(ids: ids, startingAt: track.id, mode: queue.mode)
+            let retained = Set(ids)
+            tracks.removeAll { $0.queueOnly == true && !retained.contains($0.id) }
         } else if queue.ids.contains(track.id) {
             queue.select(track.id)
         } else {
             queue = PlaybackQueue(ids: tracks.map(\.id), startingAt: track.id, mode: queue.mode)
         }
+        retainSong(queue.currentID)
         position = 0
     }
 
@@ -99,11 +111,13 @@ struct MusicLibrary: Codable, Equatable, Sendable {
 
     mutating func advance(automatic: Bool = false) {
         queue.advance(automatic: automatic)
+        retainSong(queue.currentID)
         position = 0
     }
 
     mutating func previous() {
         queue.previous()
+        retainSong(queue.currentID)
         position = 0
     }
 
@@ -114,17 +128,20 @@ struct MusicLibrary: Codable, Equatable, Sendable {
         for index in playlists.indices { playlists[index].trackIDs.removeAll { $0 == track.id } }
         queue.remove(track.id)
         if queue.ids.isEmpty { queue.append(tracks.map(\.id)) }
+        retainSong(queue.currentID)
         if isCurrent { position = 0 }
     }
 
     mutating func toggleFavorite(_ track: Track) {
         guard self.track(track.id) != nil else { return }
+        retainSong(track.id)
         stats[track.id, default: ListeningStats()].isFavorite.toggle()
         if isFavorite(track) { stats[track.id]?.isDisliked = false }
     }
 
     mutating func toggleDislike(_ track: Track) {
         guard self.track(track.id) != nil else { return }
+        retainSong(track.id)
         stats[track.id, default: ListeningStats()].isDisliked.toggle()
         if isDisliked(track) { stats[track.id]?.isFavorite = false }
     }
@@ -141,6 +158,7 @@ struct MusicLibrary: Codable, Equatable, Sendable {
 
     mutating func markPlayed(_ id: UUID, now: Date = Date()) {
         guard track(id) != nil else { return }
+        retainSong(id)
         stats[id, default: ListeningStats()].lastPlayedAt = now
     }
 
