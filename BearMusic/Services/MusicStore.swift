@@ -37,6 +37,10 @@ final class MusicStore: ObservableObject {
     private var listened: TimeInterval = 0
     private var recovered = false
     private var waitingForConnection = false
+    private var slowUntil = Date.distantPast
+    private var conserveData: Bool { connection.constrained || Date() < slowUntil }
+    private var catalogMatches: [Track] = []
+    private var deferredQualitySwitch = false
     private var observers = Set<AnyCancellable>()
     private let configFile = LibraryFiles.root.appendingPathComponent("preferences.json")
 
@@ -75,6 +79,7 @@ final class MusicStore: ObservableObject {
                     self.activate()
                 } else if self.player.isPlaying {
                     self.updatePreload()
+                    if !offline && !limited && !mobile { self.cacheIfNeeded() }
                 }
             }.store(in: &observers)
     }
@@ -114,7 +119,19 @@ final class MusicStore: ObservableObject {
     }
 
     func playOnline(_ track: Track, in tracks: [Track]) {
-        let candidates = tracks.contains(where: { $0.id == track.id }) ? tracks : [track] + tracks
+        catalogMatches = Array(tracks.prefix(120))
+        // Keep search browsing out of the library. Queue a short sequence of
+        // distinct recordings starting at the chosen item, favoring direct routes.
+        let start = tracks.firstIndex { $0.id == track.id } ?? 0
+        let ordered = Array(tracks.dropFirst(start)) + Array(tracks.prefix(start))
+        var candidates = [track]
+        for candidate in ordered {
+            guard let song = candidate.online, song.source == "wy" || lx.sources[song.source] != nil ||
+                  song.source == track.online?.source else { continue }
+            if candidates.contains(where: { $0.online?.key == song.key || SongMatch.sameRecording($0, candidate) }) { continue }
+            candidates.append(candidate)
+            if candidates.count >= 12 { break }
+        }
         let queue = collect(candidates)
         guard let item = saved(track) else { return }
         play(item, in: queue)
@@ -128,7 +145,7 @@ final class MusicStore: ObservableObject {
     }
 
     private func select(_ track: Track, in collection: [Track]?) {
-        let same = player.current?.id == track.id && playbackError == nil && player.errorMessage == nil
+        let same = !deferredQualitySwitch && player.current?.id == track.id && playbackError == nil && player.errorMessage == nil
         if !same { recordExit(completed: false) }
         library.select(track, in: collection)
         if same {
@@ -148,7 +165,7 @@ final class MusicStore: ObservableObject {
             waitingForConnection = false
             playbackError = nil
             playbackLabel = ""
-        } else if player.current == nil || playbackError != nil {
+        } else if player.current == nil || playbackError != nil || deferredQualitySwitch {
             activate()
         } else {
             player.toggle()
@@ -159,6 +176,11 @@ final class MusicStore: ObservableObject {
         cancelStation()
         recordExit(completed: false)
         library.previous()
+        activate()
+    }
+
+    func retryPlayback() {
+        savePosition()
         activate()
     }
 
@@ -224,6 +246,7 @@ final class MusicStore: ObservableObject {
         resolving = false
         waitingForConnection = false
         currentAudio = nil
+        deferredQualitySwitch = false
         playbackError = nil
         playbackLabel = ""
         cached = false
@@ -259,17 +282,21 @@ final class MusicStore: ObservableObject {
             resolveTask = Task { [weak self] in
                 guard let self else { return }
                 do {
+                    let started = ProcessInfo.processInfo.systemUptime
                     let audio = try await PlaybackResolver.find(track, config: self.settings, lx: self.lx,
-                        constrained: self.connection.constrained || badURL != nil, offline: self.connection.offline,
-                        ignoring: badURL)
+                        constrained: self.conserveData || badURL != nil, offline: self.connection.offline,
+                        ignoring: badURL, pool: self.catalogMatches)
                     try Task.checkCancellation()
                     guard let selected = self.library.current, selected.id == track.id else { return }
+                    if ProcessInfo.processInfo.systemUptime - started > 5 {
+                        self.slowUntil = Date().addingTimeInterval(90)
+                    }
                     self.begin(selected, audio: audio)
                 } catch {
                     guard !Task.isCancelled, self.library.current?.id == track.id else { return }
                     self.resolving = false
                     self.playbackLabel = ""
-                    if automaticSkips > 0, self.library.queue.mode != .single {
+                    if automaticSkips > 0, self.library.queue.mode != .single, !self.connection.offline {
                         self.library.advance()
                         self.activate(automaticSkips: automaticSkips - 1)
                         return
@@ -295,6 +322,7 @@ final class MusicStore: ObservableObject {
 
     private func recover(_ track: Track, failedURL: URL, position: Double) {
         guard library.current?.id == track.id else { return }
+        slowUntil = Date().addingTimeInterval(120)
         library.remember(position, for: track.id)
         if !recovered {
             activate(ignoring: failedURL)
@@ -306,7 +334,7 @@ final class MusicStore: ObservableObject {
 
     private func cacheIfNeeded() {
         guard let audio = currentAudio, let track = library.current, !cached, settings.cacheMB > 0,
-              !connection.offline, !connection.constrained, !connection.mobile else { return }
+              !connection.offline, !conserveData, !connection.mobile else { return }
         cachingTask?.cancel()
         let limit = settings.cacheMB
         cachingTask = Task { [weak self] in
@@ -345,13 +373,13 @@ final class MusicStore: ObservableObject {
             return
         }
         player.cancelPreload()
-        guard player.wantsPlayback, !connection.constrained else { return }
+        guard player.wantsPlayback, !conserveData else { return }
         preloadTask = Task { [weak self] in
             // Current-track buffering always wins. Give it a head start.
             try? await Task.sleep(for: .seconds(3))
             guard let self, !Task.isCancelled, self.player.isPlaying,
                   let audio = try? await PlaybackResolver.find(track, config: self.settings, lx: self.lx,
-                        constrained: self.connection.constrained, offline: self.connection.offline),
+                        constrained: self.conserveData, offline: self.connection.offline, pool: self.catalogMatches),
                   !Task.isCancelled, self.library.queue.nextID() == track.id else { return }
             self.prefetched = (track.id, audio, Date().addingTimeInterval(300))
             self.player.preload(track, url: audio.url)
@@ -421,22 +449,28 @@ final class MusicStore: ObservableObject {
         }
         if old.repair != config.repair, let current = library.current { repair(current) }
         if old.quality != config.quality || old.lines != config.lines {
+            PlaybackResolver.invalidateChecks()
             invalidatePreload()
             if library.current?.online != nil, player.wantsPlayback || resolving {
                 savePosition()
                 activate()
                 return
             }
+            deferredQualitySwitch = library.current?.online != nil
         }
         updatePreload()
     }
 
     func sourceChanged() {
+        PlaybackResolver.invalidateChecks()
         invalidatePreload()
         if library.current?.online != nil, resolving || player.wantsPlayback || playbackError != nil {
             savePosition()
             activate()
-        } else { updatePreload() }
+        } else {
+            deferredQualitySwitch = library.current?.online != nil
+            updatePreload()
+        }
     }
 
     func installConfig(_ text: String, from url: String?) throws {
@@ -550,6 +584,7 @@ final class MusicStore: ObservableObject {
     }
 
     private func tune(_ tracks: [Track], mode: RadioMode, mood: String?) {
+        catalogMatches = tracks
         let queue = collect(tracks)
         guard let first = queue.first else {
             message = mode == .favorites ? "点爱心收藏几首歌，就可以听喜欢的歌了。" : "没有匹配的歌曲。换个关键词，或先搜索、导入一些音乐。"

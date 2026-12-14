@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ contains(github.ref_name, '-intel-') && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 35
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -32,15 +32,19 @@ jobs:
           CAPTURE_PREVIEW: ${{ startsWith(github.ref, 'refs/tags/ios-build-preview-') && '1' || '0' }}
         shell: bash
         run: |
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            unset DEVELOPER_DIR
+            echo "::notice::Using the runner's default Xcode"
+          fi
           if ! bash scripts/build-ios.sh 2>&1 | tee "$RUNNER_TEMP/xcode.log"; then
-            grep -Ei 'error:|failed \(|test session results|failed to|no compatible|unable to' "$RUNNER_TEMP/xcode.log" \
+            grep -Ei 'error:|failed \(|test session results|failed to|no compatible|unable to|Fixture check|Expected |Missing compiled' "$RUNNER_TEMP/xcode.log" \
               | head -20 | cut -c1-450 | while IFS= read -r issue; do
                 echo "::error::${issue//%/%25}"
               done
             exit 1
           fi
-          grep -E 'Testing on iPhone|Executed [0-9]+ tests, with|Xcode [0-9]+\.[0-9]+$' "$RUNNER_TEMP/xcode.log" \
-            | tail -10 | while IFS= read -r line; do
+          grep -E 'Testing on iPhone|Executed [0-9]+ tests, with|Xcode [0-9]+\.[0-9]+$|Fixture check' "$RUNNER_TEMP/xcode.log" \
+            | tail -22 | while IFS= read -r line; do
               echo "::notice::${line//%/%25}"
             done || true
 
@@ -59,7 +63,7 @@ jobs:
           name: preview
           path: |
             build/BearMusic-unsigned.ipa
-            build/Player.png
+            build/*.png
           if-no-files-found: error
           retention-days: 1
 
@@ -83,8 +87,10 @@ jobs:
           unzip -tq BearMusic-unsigned.ipa
           sha256sum BearMusic-unsigned.ipa > SHA256SUMS.txt
           files=(BearMusic-unsigned.ipa SHA256SUMS.txt)
-          if [ -s Player.png ]; then files+=(Player.png); fi
+          for screenshot in Player.png Sources.png Radio.png Library.png Lyrics.png Search.png; do
+            if [ -s "$screenshot" ]; then files+=("$screenshot"); fi
+          done
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
-            --title "小熊音乐 iOS · 预览版" \
-            --notes "未签名的 iPhone 测试包，支持 iOS 17 及以上，需自行签名。普通版未注册 CarPlay 独立场景。安装前请保留原始音乐文件。" \
+            --title "小熊音乐 iOS 0.2.0 · 预览版" \
+            --notes "iOS 17+ 自签测试包。支持五路优先搜索、音源管理、可播检测、预加载、缓存与个性电台。搜索结果能否播放取决于提供方授权。仅安装自己信任的 LX 脚本。普通版未注册独立 CarPlay 场景。升级前请备份原始音乐文件。" \
             "${files[@]}"

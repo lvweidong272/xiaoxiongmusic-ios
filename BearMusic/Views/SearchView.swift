@@ -14,6 +14,10 @@ struct SearchView: View {
     @State private var loading = Set<String>()
     @State private var supported = Set<String>()
     @State private var showingSettings = false
+    @State private var checked = Set<String>()
+    @State private var playable: [String: String] = [:]
+    @State private var filtering = false
+    @State private var checking: Task<Void, Never>?
 
     init(initial: String = "") {
         _input = State(initialValue: initial)
@@ -90,14 +94,17 @@ struct SearchView: View {
         .preferredColorScheme(.dark)
         .tint(.polarMint)
         .onAppear { if term.isEmpty { editing = true } }
+        .onDisappear { resetChecks() }
         .onReceive(store.lx.$sources) { sources in
             supported = Set(sources.keys).union(["wy"])
         }
         .onChange(of: search.enabled) { _, enabled in
+            resetChecks()
             pages = pages.filter { enabled.contains($0.key) }
             if case .line(let id) = scope, !enabled.contains(id) { select(.all) }
         }
         .task(id: search) { await run(search) }
+        .onChange(of: store.settings.quality) { _, _ in resetChecks() }
         .task(id: local) {
             let found = await local.find()
             guard !Task.isCancelled else { return }
@@ -271,7 +278,11 @@ struct SearchView: View {
         } else {
             if !lines.isEmpty { searchStatus(count: songs.count) }
             sourceHint
-            ForEach(songs) { track in row(track, in: songs) }
+            if !songs.isEmpty, lines.contains(where: { supported.contains($0.id) }) {
+                verificationBar(songs)
+            }
+            let visible = filtering ? songs.filter { playable[$0.online?.key ?? ""] != nil } : songs
+            ForEach(visible) { track in row(track, in: visible) }
             if !songs.isEmpty && (!loading.isEmpty || action.stopped) {
                 HStack(spacing: 10) {
                     if action.stopped {
@@ -286,6 +297,86 @@ struct SearchView: View {
             } else if !lines.isEmpty && loading.isEmpty && !action.stopped {
                 footer(hasResults: !songs.isEmpty)
             }
+        }
+    }
+
+    private func verificationBar(_ songs: [Track]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 14) {
+                Button {
+                    if checking == nil { verify(songs) }
+                    else { checking?.cancel(); checking = nil }
+                } label: {
+                    HStack(spacing: 6) {
+                        if checking != nil { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "checkmark.circle") }
+                        Text(checking != nil ? "停止检测" : checked.isEmpty ? "查找可播" : "再查一组")
+                    }
+                }.foregroundStyle(Color.polarMint)
+                Spacer()
+                if !checked.isEmpty {
+                    Button(filtering ? "显示全部" : "仅看已验证 \(playable.count)") { filtering.toggle() }
+                        .disabled(!filtering && playable.isEmpty)
+                }
+            }.font(.subheadline.weight(.medium)).frame(minHeight: 44)
+            if !checked.isEmpty {
+                Text("已检查 \(checked.count) 个版本，\(playable.count) 个返回音频。可用性会随时间变化。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.bottom, 5)
+    }
+
+    private func resetChecks() {
+        checking?.cancel()
+        checking = nil
+        checked.removeAll()
+        playable.removeAll()
+        filtering = false
+    }
+
+    private func verify(_ songs: [Track]) {
+        editing = false
+        let direct = songs.filter { supported.contains($0.online?.source ?? "") }
+        let candidates = direct.isEmpty ? songs : direct
+        let remaining = candidates.filter { !checked.contains($0.online?.key ?? "") }
+        if remaining.isEmpty { resetChecks() }
+        let next = remaining.isEmpty ? candidates : remaining
+        // Explicit action only. Check a small batch, at most two requests in parallel,
+        // and reuse a validated address when the listener taps the result.
+        let batch = Array(next.prefix(direct.isEmpty ? 4 : 8))
+        checking = Task { @MainActor in
+            for start in stride(from: 0, to: batch.count, by: 2) {
+                if Task.isCancelled { return }
+                let first = batch[start]
+                let second = batch.indices.contains(start + 1) ? batch[start + 1] : nil
+                async let a = check(first, pool: songs)
+                async let b = check(second, pool: songs)
+                let pair = await (a,b)
+                guard !Task.isCancelled else { return }
+                recordCheck(first, result: pair.0)
+                if let second { recordCheck(second, result: pair.1) }
+            }
+            if !Task.isCancelled {
+                checking = nil
+                if !playable.isEmpty { filtering = true }
+            }
+        }
+    }
+
+    private func check(_ track: Track?, pool: [Track]) async -> ResolvedAudio? {
+        guard let track else { return nil }
+        return await PlaybackResolver.check(store.saved(track) ?? track, pool: pool, config: store.settings,
+                                            lx: store.lx, constrained: store.connection.constrained,
+                                            offline: store.connection.offline)
+    }
+
+    private func recordCheck(_ track: Track, result: ResolvedAudio?) {
+        guard let key = track.online?.key else { return }
+        checked.insert(key)
+        if let result {
+            let source = lines.first { $0.id == result.source }?.name ?? result.source
+            playable[key] = result.source == track.online?.source ? result.label : source + " · " + result.label
         }
     }
 
@@ -412,7 +503,11 @@ struct SearchView: View {
                             HStack(spacing: 6) {
                                 Text(lines.first { $0.id == source }?.name ?? source)
                                     .foregroundStyle(Color.auroraLilac)
-                                if !supported.contains(source) {
+                                if let key = track.online?.key, let quality = playable[key] {
+                                    Text("已验证 · " + quality).foregroundStyle(Color.polarMint).lineLimit(1)
+                                } else if let key = track.online?.key, checked.contains(key) {
+                                    Text("未取得音频").foregroundStyle(.secondary)
+                                } else if !supported.contains(source) {
                                     Text("仅搜索").foregroundStyle(.secondary)
                                 }
                             }.font(.caption2.weight(.medium))
@@ -445,6 +540,7 @@ struct SearchView: View {
         let previous = term
         input = value
         guard previous != term else { return }
+        resetChecks()
         pages.removeAll()
         loading.removeAll()
         action = .typing
@@ -461,17 +557,20 @@ struct SearchView: View {
 
     private func select(_ value: SearchScope) {
         guard scope != value else { return }
+        resetChecks()
         scope = value
         loading.removeAll()
         action = .submit(UUID())
     }
 
     private func settings() {
+        resetChecks()
         editing = false
         showingSettings = true
     }
 
     private func close() {
+        resetChecks()
         action = .stop(nil)
         editing = false
         dismiss()

@@ -210,9 +210,7 @@ struct PlayerScreen: View {
                 Text(failure).font(.footnote).foregroundStyle(.white.opacity(0.86))
                     .lineLimit(2).minimumScaleFactor(0.85)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重试") {
-                    if store.playbackError != nil { store.play(track) } else { player.resume() }
-                }.foregroundStyle(Color.polarMint)
+                Button("重试") { store.retryPlayback() }.foregroundStyle(Color.polarMint)
                 Button("换版本") { search(track.title) }.foregroundStyle(Color.polarMint)
             }.font(.subheadline.weight(.semibold))
         } else {
@@ -255,6 +253,10 @@ struct PlayerScreen: View {
                     HStack(spacing: 5) {
                         Text(track.artist.isEmpty ? "未知歌手" : track.artist).lineLimit(1)
                         Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                        if track.online != nil && !store.playbackLabel.isEmpty {
+                            Text(store.playbackLabel).font(.caption).lineLimit(1)
+                                .foregroundStyle(Color.polarMint).minimumScaleFactor(0.8)
+                        }
                     }.font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.78))
                 }
             }

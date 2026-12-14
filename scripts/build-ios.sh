@@ -49,6 +49,13 @@ if [[ "${CAPTURE_PREVIEW:-0}" == 1 ]]; then
        xcrun simctl launch --terminate-running-process "$device" com.xiaoxiong.music; then
         sleep 4
         xcrun simctl io "$device" screenshot "$output/Player.png" || echo "Screenshot unavailable"
+        for view in Sources Radio Library Lyrics Search; do
+            name=$(echo "$view" | tr '[:upper:]' '[:lower:]')
+            if xcrun simctl launch --terminate-running-process "$device" com.xiaoxiong.music -preview "$name"; then
+                sleep 3
+                xcrun simctl io "$device" screenshot "$output/$view.png" || echo "Screenshot unavailable"
+            fi
+        done
     fi
 fi
 

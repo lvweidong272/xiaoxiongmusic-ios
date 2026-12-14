@@ -36,6 +36,28 @@ final class Connection: ObservableObject {
 
 @MainActor
 enum PlaybackResolver {
+    typealias Verify = @MainActor (URL) async -> URL?
+    /// Only short-lived search checks are kept here. Never serialize CDN URLs,
+    /// and discard them immediately if the user changes the source or quality.
+    private struct CheckedAudio {
+        let audio: ResolvedAudio
+        let expiry: Date
+        let limited: Bool
+    }
+    private static var checked: [String: CheckedAudio] = [:]
+    static func invalidateChecks() { checked.removeAll() }
+
+    static func check(_ track: Track, pool: [Track], config: SourceConfig,
+                      lx: LXSource, constrained: Bool, offline: Bool) async -> ResolvedAudio? {
+        guard let song = track.online, !Task.isCancelled else { return nil }
+        let audio = try? await find(track, config: config, lx: lx, constrained: constrained,
+                                    offline: offline, pool: pool, limitLookup: true)
+        guard let audio, !Task.isCancelled else { return nil }
+        if checked.count > 64 { checked.removeAll() }
+        checked[song.key] = CheckedAudio(audio: audio, expiry: Date().addingTimeInterval(120), limited: constrained)
+        return audio
+    }
+
     enum Failure: LocalizedError {
         case noSource, access, offline, invalid, unavailable
 
@@ -51,8 +73,12 @@ enum PlaybackResolver {
     }
 
     static func find(_ track: Track, config: SourceConfig, lx: LXSource,
-                     constrained: Bool, offline: Bool, ignoring badURL: URL? = nil) async throws -> ResolvedAudio {
+                     constrained: Bool, offline: Bool, ignoring badURL: URL? = nil,
+                     pool: [Track] = [], limitLookup: Bool = false,
+                     verify: Verify? = nil) async throws -> ResolvedAudio {
         guard let original = track.online else { throw Failure.invalid }
+        try Task.checkCancellation()
+        let verifyAudio: Verify = verify ?? { await probe($0) }
         let active = config.active
         let supported = active.first { $0.id == original.source }
         let levels = config.quality.levels(constrained: constrained, supported: supported?.levels ?? [])
@@ -67,7 +93,11 @@ enum PlaybackResolver {
         }
         guard !offline else { throw Failure.offline }
         guard supported != nil else { throw Failure.noSource }
-        if let result = try await direct(track, levels: levels, lx: lx, badURL: badURL) { return result }
+        if let item = checked[original.key], item.expiry > Date(), !item.audio.cached, item.audio.url != badURL,
+           item.limited == constrained, active.contains(where: { $0.id == item.audio.source }) {
+            return item.audio
+        }
+        if let result = try await direct(track, levels: levels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
         // Only switch editions when title, artist and running time all match.
         var alternatives = [String]()
         for line in active where line.id != original.source {
@@ -76,23 +106,33 @@ enum PlaybackResolver {
         }
         for source in alternatives.prefix(2) {
             try Task.checkCancellation()
-            guard let songs = try? await CatalogSearch.search("\(track.title) \(track.artist)", source: source),
-                  let exact = songs.first(where: { SongMatch.sameRecording(track, $0) }) else { continue }
-            if let result = try await direct(exact, levels: levels, lx: lx, badURL: badURL) { return result }
+            let known = pool.first { $0.online?.source == source && SongMatch.sameRecording(track, $0) }
+            let exact: Track
+            if let known {
+                exact = known
+            } else {
+                if limitLookup && pool.contains(where: { $0.online?.source == source }) { continue }
+                guard let songs = try? await CatalogSearch.search("\(track.title) \(track.artist)", source: source),
+                      let match = songs.first(where: { SongMatch.sameRecording(track, $0) }) else { continue }
+                exact = match
+            }
+            let options = active.first { $0.id == source }?.levels ?? []
+            let fallbackLevels = config.quality.levels(constrained: constrained, supported: options)
+            if let result = try await direct(exact, levels: fallbackLevels, lx: lx, badURL: badURL, verify: verifyAudio) { return result }
         }
         try Task.checkCancellation()
         throw Failure.access
     }
 
     private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource,
-                               badURL: URL?) async throws -> ResolvedAudio? {
+                               badURL: URL?, verify: Verify) async throws -> ResolvedAudio? {
         guard let song = track.online else { return nil }
         if let allowed = lx.sources[song.source] {
             let available = levels.filter { allowed.contains($0.lx) }
-            for option in available.prefix(2) {
+            for option in available {
                 try Task.checkCancellation()
                 if let url = try? await lx.resolve(track, quality: option.lx), url != badURL,
-                   let actual = await probe(url), actual != badURL {
+                   let actual = await verify(url), actual != badURL {
                     return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
                 }
             }
@@ -106,7 +146,7 @@ enum PlaybackResolver {
         } else {
             directURL = nil
         }
-        if let directURL, let actual = await probe(directURL), actual != badURL {
+        if let directURL, let actual = await verify(directURL), actual != badURL {
             return ResolvedAudio(url: actual, quality: "native", source: song.source, cached: false)
         }
         return nil

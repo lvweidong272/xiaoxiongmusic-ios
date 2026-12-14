@@ -22,7 +22,7 @@ let package = Package(
             path: "Tests",
             exclude: [
                 "PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift",
-                "AudioCacheTests.swift", "MetadataTests.swift", "LXIntegrationTests.swift"
+                "AudioCacheTests.swift", "MetadataTests.swift", "LXIntegrationTests.swift", "OnlineIntegrationTests.swift"
             ],
             sources: ["Core", "WaveformTests.swift", "StreamTests.swift"]
         )
