@@ -202,7 +202,7 @@ final class MusicStore: ObservableObject {
         guard let track = library.current else { return }
         let file = LibraryFiles.lyricsURL(for: track)
         lyricsTask = Task { [weak self] in
-            let parsed = await Task.detached(priority: .utility) {
+            let parsed = await Task.detached(priority: .userInitiated) {
                 Lyrics((try? String(contentsOf: file, encoding: .utf8)) ?? "")
             }.value
             guard !Task.isCancelled, self?.library.current?.id == track.id else { return }

@@ -77,7 +77,7 @@ final class PlaybackIntegrationTests: XCTestCase {
         XCTAssertFalse(engine.isPlaying)
         XCTAssertNil(engine.errorMessage)
         XCTAssertTrue(transitions.isEmpty)
-        XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution)
+        XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution, engine.waveformError ?? "Waveform pending")
         XCTAssertEqual(engine.elapsed, 1.25, accuracy: 0.001)
         XCTAssertEqual(engine.duration, 2, accuracy: 0.001)
         engine.seek(to: 99)
@@ -112,6 +112,6 @@ final class PlaybackIntegrationTests: XCTestCase {
         XCTAssertNil(engine.errorMessage)
         XCTAssertFalse(engine.isLoading)
         XCTAssertFalse(engine.isPlaying)
-        XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution)
+        XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution, engine.waveformError ?? "Waveform pending")
     }
 }

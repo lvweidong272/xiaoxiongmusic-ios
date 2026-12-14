@@ -30,7 +30,7 @@
 bash scripts/build-ios.sh
 ```
 
-产物保存在 `build/BearMusic-unsigned.ipa`。使用 [GitHub macOS 运行器](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md) 时，脚本优先选择新系统上可用的 iPhone 17 Pro Max 模拟器。
+产物保存在 `build/BearMusic-unsigned.ipa`。使用 [GitHub macOS 运行器](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md) 时，脚本优先选择新系统上可用的 iPhone 17 Pro Max 模拟器。
 
 ## CarPlay 与后台播放
 

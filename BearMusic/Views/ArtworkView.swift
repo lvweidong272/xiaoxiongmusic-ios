@@ -31,7 +31,7 @@ struct ArtworkView: View {
             image = nil
             let url = LibraryFiles.artworkURL(for: track)
             let side: CGFloat = thumbnail ? 150 : 1024
-            let result = await Task.detached(priority: .utility) { () -> UIImage? in
+            let result = await Task.detached(priority: thumbnail ? .medium : .userInitiated) { () -> UIImage? in
                 guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
                 return image.preparingThumbnail(of: CGSize(width: side, height: side)) ?? image
             }.value

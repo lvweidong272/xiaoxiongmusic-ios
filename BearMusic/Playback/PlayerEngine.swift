@@ -42,6 +42,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var waveform: [Float] = []
+    private(set) var waveformError: String?
 
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
@@ -89,13 +90,14 @@ final class PlayerEngine: NSObject, ObservableObject {
         duration = track.duration.isFinite ? max(0, track.duration) : 0
         elapsed = bounded(startAt)
         isLoading = item.player == nil
-        if !reuseWaveform { loadWaveform(for: item) }
+        waveformError = nil
+        if !reuseWaveform { waveform = [] }
         if !autoplay { deactivateSession() }
         if let player = item.player {
             install(player)
         } else {
             updateNowPlaying()
-            if item.task == nil { open(item, priority: .userInitiated) }
+            if item.task == nil { open(item) }
         }
     }
 
@@ -113,8 +115,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         } else if active.task == nil {
             // Retry a file that was temporarily unavailable.
             isLoading = true
-            if waveform.isEmpty { loadWaveform(for: active) }
-            open(active, priority: .userInitiated)
+            open(active)
         }
     }
 
@@ -158,6 +159,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         duration = 0
         elapsed = 0
         waveform = []
+        waveformError = nil
         errorMessage = nil
     }
 
@@ -169,7 +171,8 @@ final class PlayerEngine: NSObject, ObservableObject {
         guard url.isFileURL, active?.matches(track, url) != true else { return }
         let item = AudioItem(track, url: url)
         next = item
-        open(item, priority: .utility)
+        // A manual skip may promote this decoder immediately, before it opens.
+        open(item)
     }
 
     func cancelPreload() {
@@ -188,18 +191,23 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     private func loadWaveform(for item: AudioItem) {
         waveformTask?.cancel()
-        waveform = []
-        guard item.url.isFileURL else { return }
-        waveformTask = Task(priority: .utility) { [weak self, waveforms] in
-            let samples = try? await waveforms.samples(for: item.id, at: item.url)
-            guard !Task.isCancelled, let self, self.active === item else { return }
-            self.waveform = samples ?? []
+        waveformError = nil
+        waveformTask = Task(priority: .userInitiated) { [weak self, waveforms] in
+            do {
+                let samples = try await waveforms.samples(for: item.id, at: item.url)
+                guard !Task.isCancelled, let self, self.active === item else { return }
+                self.waveform = samples
+                if samples.isEmpty { self.waveformError = "No PCM frames" }
+            } catch {
+                guard !Task.isCancelled, let self, self.active === item else { return }
+                self.waveformError = error.localizedDescription
+            }
         }
     }
 
-    private func open(_ item: AudioItem, priority: TaskPriority) {
+    private func open(_ item: AudioItem) {
         let url = item.url
-        item.task = Task.detached(priority: priority) { [weak self, weak item] in
+        item.task = Task.detached(priority: .userInitiated) { [weak self, weak item] in
             guard !Task.isCancelled else { return }
             let audio = OpenedAudio(url: url)
             guard !Task.isCancelled, let item else { return }
@@ -235,6 +243,9 @@ final class PlayerEngine: NSObject, ObservableObject {
         duration = player.duration
         elapsed = bounded(elapsed)
         isLoading = false
+        // Only analyze a file after the active decoder has opened it. A retry
+        // uses this same path and never races an earlier failed analysis.
+        if waveform.isEmpty, let active { loadWaveform(for: active) }
         if wantsPlayback {
             start(player)
         } else {
