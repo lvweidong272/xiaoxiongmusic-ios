@@ -1,0 +1,412 @@
+import AVFoundation
+import Combine
+import Foundation
+
+/// Hand the newly opened decoder to the main actor exactly once. All playback
+/// operations, including prepareToPlay(), happen there after the handoff.
+private struct OpenedAudio: @unchecked Sendable {
+    let player: AVAudioPlayer
+
+    init?(url: URL) {
+        guard url.isFileURL, let player = try? AVAudioPlayer(contentsOf: url),
+              player.duration.isFinite, player.duration > 0 else { return nil }
+        self.player = player
+    }
+}
+
+@MainActor
+private final class AudioItem {
+    let id: UUID
+    let url: URL
+    var player: AVAudioPlayer?
+    var task: Task<Void, Never>?
+
+    init(_ track: Track, url: URL) {
+        id = track.id
+        self.url = url
+    }
+
+    func matches(_ track: Track, _ url: URL) -> Bool {
+        id == track.id && self.url == url
+    }
+
+    deinit { task?.cancel() }
+}
+
+@MainActor
+final class PlayerEngine: NSObject, ObservableObject {
+    @Published private(set) var current: Track?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var elapsed: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var isLoading = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var waveform: [Float] = []
+
+    var onNext: (() -> Void)?
+    var onPrevious: (() -> Void)?
+    var onEnded: (() -> Void)?
+    var onPlaybackChange: ((Bool) -> Void)?
+
+    private let session = AVAudioSession.sharedInstance()
+    private let controls = NowPlayingController()
+    private let waveforms = WaveformStore()
+    private var active: AudioItem?
+    private var next: AudioItem?
+    private var waveformTask: Task<Void, Never>?
+    private var timer: AnyCancellable?
+    private var notifications = Set<AnyCancellable>()
+    private var sessionActive = false
+    private var wantsPlayback = false
+    private var resumeAfterInterruption = false
+
+    override init() {
+        super.init()
+        observeSession()
+    }
+
+    deinit { waveformTask?.cancel() }
+
+    func play(_ track: Track, url: URL, startAt: Double = 0, autoplay: Bool = true) {
+        // Promote even an in-flight preload. Identity checks keep old completions
+        // from replacing a newer selection, including rapid A → B → A changes.
+        let item: AudioItem
+        if let next, next.matches(track, url) {
+            item = next
+            self.next = nil
+        } else {
+            cancelPreload()
+            item = AudioItem(track, url: url)
+        }
+
+        let reuseWaveform = active?.matches(track, url) == true && !waveform.isEmpty
+        retireCurrent()
+        active = item
+        current = track
+        errorMessage = nil
+        wantsPlayback = autoplay
+        resumeAfterInterruption = false
+        duration = track.duration.isFinite ? max(0, track.duration) : 0
+        elapsed = bounded(startAt)
+        isLoading = item.player == nil
+        if !reuseWaveform { loadWaveform(for: item) }
+        if !autoplay { deactivateSession() }
+        if let player = item.player {
+            install(player)
+        } else {
+            updateNowPlaying()
+            if item.task == nil { open(item, priority: .userInitiated) }
+        }
+    }
+
+    func toggle() {
+        if wantsPlayback { pause() } else { resume() }
+    }
+
+    func resume() {
+        guard let active, !isPlaying else { return }
+        resumeAfterInterruption = false
+        wantsPlayback = true
+        errorMessage = nil
+        if let player = active.player {
+            start(player)
+        } else if active.task == nil {
+            // Retry a file that was temporarily unavailable.
+            isLoading = true
+            if waveform.isEmpty { loadWaveform(for: active) }
+            open(active, priority: .userInitiated)
+        }
+    }
+
+    func pause() {
+        wantsPlayback = false
+        resumeAfterInterruption = false
+        capturePositionAndStop()
+        deactivateSession()
+        updateNowPlaying()
+    }
+
+    func seek(to seconds: Double) {
+        guard active != nil, seconds.isFinite else { return }
+        // During an asynchronous open, install() applies the latest position.
+        elapsed = bounded(seconds)
+        if let player = active?.player {
+            if isPlaying && elapsed >= duration {
+                player.stop()
+                finish(player, successfully: true)
+                return
+            }
+            player.currentTime = elapsed
+            // The user can scrub back while an EOF callback is already queued.
+            if isPlaying && !player.isPlaying && !player.play() {
+                fail("无法继续播放这首歌曲，请重试。")
+                return
+            }
+        }
+        updateNowPlaying()
+    }
+
+    func stop() {
+        wantsPlayback = false
+        resumeAfterInterruption = false
+        cancelPreload()
+        retireCurrent()
+        controls.clear()
+        deactivateSession()
+        current = nil
+        isLoading = false
+        duration = 0
+        elapsed = 0
+        waveform = []
+        errorMessage = nil
+    }
+
+    func clearError() { errorMessage = nil }
+
+    func preload(_ track: Track, url: URL) {
+        guard next?.matches(track, url) != true else { return }
+        cancelPreload()
+        guard url.isFileURL, active?.matches(track, url) != true else { return }
+        let item = AudioItem(track, url: url)
+        next = item
+        open(item, priority: .utility)
+    }
+
+    func cancelPreload() {
+        next?.task?.cancel()
+        next?.player?.stop()
+        next = nil
+    }
+
+    func removeWaveformCache(for track: Track) {
+        if current?.id == track.id {
+            waveformTask?.cancel()
+            waveform = []
+        }
+        Task { [waveforms] in await waveforms.remove(track.id) }
+    }
+
+    private func loadWaveform(for item: AudioItem) {
+        waveformTask?.cancel()
+        waveform = []
+        guard item.url.isFileURL else { return }
+        waveformTask = Task(priority: .utility) { [weak self, waveforms] in
+            let samples = try? await waveforms.samples(for: item.id, at: item.url)
+            guard !Task.isCancelled, let self, self.active === item else { return }
+            self.waveform = samples ?? []
+        }
+    }
+
+    private func open(_ item: AudioItem, priority: TaskPriority) {
+        let url = item.url
+        item.task = Task.detached(priority: priority) { [weak self, weak item] in
+            guard !Task.isCancelled else { return }
+            let audio = OpenedAudio(url: url)
+            guard !Task.isCancelled, let item else { return }
+            await self?.didOpen(audio, for: item)
+        }
+    }
+
+    private func didOpen(_ audio: OpenedAudio?, for item: AudioItem) {
+        item.task = nil
+        guard item === active || item === next else { return }
+        item.player = audio?.player
+        if item === active {
+            guard let player = item.player else {
+                fail("无法打开音频，请检查文件是否存在、损坏或格式不受支持。")
+                return
+            }
+            install(player)
+        } else if item.player == nil {
+            cancelPreload()
+        } else {
+            warmNextIfPlaying()
+        }
+    }
+
+    private func warmNextIfPlaying() {
+        // prepareToPlay activates an audio session even without play().
+        guard isPlaying, sessionActive, let player = next?.player else { return }
+        if !player.prepareToPlay() { cancelPreload() }
+    }
+
+    private func install(_ player: AVAudioPlayer) {
+        player.delegate = self
+        duration = player.duration
+        elapsed = bounded(elapsed)
+        isLoading = false
+        if wantsPlayback {
+            start(player)
+        } else {
+            player.currentTime = elapsed
+            updateNowPlaying()
+        }
+    }
+
+    private func start(_ player: AVAudioPlayer) {
+        do {
+            if !sessionActive {
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+                try session.setActive(true)
+                sessionActive = true
+            }
+        } catch {
+            fail("暂时无法启用音频输出，请稍后重试。")
+            return
+        }
+
+        if elapsed >= duration { elapsed = 0 }
+        player.currentTime = elapsed
+        guard player.play() else {
+            fail("无法播放这首歌曲，请重试。")
+            return
+        }
+        controls.connect(to: self)
+        setPlaying(true)
+        updateNowPlaying()
+        warmNextIfPlaying()
+    }
+
+    private func finish(_ player: AVAudioPlayer, successfully: Bool) {
+        guard player === active?.player, wantsPlayback, isPlaying, !player.isPlaying else { return }
+        guard successfully else {
+            fail("音频播放意外中止，请检查文件。")
+            return
+        }
+        wantsPlayback = false
+        elapsed = duration
+        setPlaying(false)
+        updateNowPlaying()
+        onEnded?()
+        // A synchronous queue advance can reuse the active audio session.
+        if !wantsPlayback { deactivateSession() }
+    }
+
+    private func fail(_ message: String) {
+        wantsPlayback = false
+        resumeAfterInterruption = false
+        isLoading = false
+        errorMessage = message
+        capturePositionAndStop()
+        active?.player?.delegate = nil
+        active?.player = nil
+        deactivateSession()
+        updateNowPlaying()
+    }
+
+    private func bounded(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return 0 }
+        return duration > 0 ? min(value, duration) : value
+    }
+
+    private func capturePositionAndStop() {
+        if let player = active?.player {
+            if isPlaying { elapsed = bounded(player.currentTime) }
+            // stop releases the hardware. start() restores the captured position.
+            player.stop()
+        }
+        setPlaying(false)
+    }
+
+    private func retireCurrent() {
+        waveformTask?.cancel()
+        waveformTask = nil
+        active?.task?.cancel()
+        active?.player?.delegate = nil
+        capturePositionAndStop()
+        active = nil
+    }
+
+    private func setPlaying(_ playing: Bool) {
+        guard playing != isPlaying else { return }
+        isPlaying = playing
+        if playing {
+            timer = Timer.publish(every: 0.2, on: .main, in: .common)
+                .autoconnect()
+                .sink { [weak self] _ in
+                    guard let self, let player = self.active?.player, player.isPlaying else { return }
+                    self.elapsed = self.bounded(player.currentTime)
+                }
+        } else {
+            timer = nil
+        }
+        onPlaybackChange?(playing)
+    }
+
+    private func updateNowPlaying() {
+        guard let current else { return }
+        controls.update(track: current, elapsed: elapsed, duration: duration, isPlaying: isPlaying)
+    }
+
+    private func deactivateSession() {
+        next?.player?.stop()
+        guard sessionActive else { return }
+        sessionActive = false
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func observeSession() {
+        let center = NotificationCenter.default
+        center.publisher(for: AVAudioSession.interruptionNotification, object: session)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.interruption($0) }
+            .store(in: &notifications)
+        center.publisher(for: AVAudioSession.routeChangeNotification, object: session)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] event in
+                let raw = event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                if raw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                    self?.pause()
+                }
+            }
+            .store(in: &notifications)
+        center.publisher(for: AVAudioSession.mediaServicesWereResetNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.sessionActive = false
+                self.cancelPreload()
+                if let track = self.current, let url = self.active?.url {
+                    self.play(track, url: url, startAt: self.elapsed, autoplay: false)
+                }
+            }
+            .store(in: &notifications)
+    }
+
+    private func interruption(_ event: Notification) {
+        guard let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            let wasPlaying = wantsPlayback
+            sessionActive = false
+            pause()
+            resumeAfterInterruption = wasPlaying
+        case .ended:
+            guard resumeAfterInterruption else { return }
+            resumeAfterInterruption = false
+            let options = event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            if AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                resume()
+            }
+        @unknown default:
+            break
+        }
+    }
+}
+
+extension PlayerEngine: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self, weak player] in
+            guard let player else { return }
+            self?.finish(player, successfully: flag)
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor [weak self, weak player] in
+            guard let self, let player, player === self.active?.player else { return }
+            self.fail("音频解码失败，请检查文件。")
+        }
+    }
+}

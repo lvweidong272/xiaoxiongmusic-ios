@@ -1,0 +1,16 @@
+/.qa/
+/.build/
+/build/
+/DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+*.ipa
+*.xcarchive
+*.xcresult
+*.p12
+*.mobileprovision
+*.p8
+*.cer
+*.key
+.env

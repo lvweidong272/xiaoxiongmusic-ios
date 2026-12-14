@@ -1,0 +1,89 @@
+import Combine
+import MediaPlayer
+import UIKit
+
+@MainActor
+final class NowPlayingController {
+    private var commands = [AnyCancellable]()
+    private var info = [String: Any]()
+    private var trackID: UUID?
+    private var artworkTask: Task<Void, Never>?
+
+    // Connect only after playback succeeds. Restoring a paused queue on launch
+    // must leave the system's current music app in control.
+    func connect(to engine: PlayerEngine) {
+        guard commands.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        bind(center.playCommand, to: engine) { player, _ in player.resume() }
+        bind(center.pauseCommand, to: engine) { player, _ in player.pause() }
+        bind(center.togglePlayPauseCommand, to: engine) { player, _ in player.toggle() }
+        bind(center.previousTrackCommand, to: engine) { player, _ in player.onPrevious?() }
+        bind(center.nextTrackCommand, to: engine) { player, _ in player.onNext?() }
+        bind(center.changePlaybackPositionCommand, to: engine) { player, position in
+            if let position { player.seek(to: position) }
+        }
+    }
+
+    private func bind(_ command: MPRemoteCommand, to engine: PlayerEngine,
+                      action: @escaping @MainActor @Sendable (PlayerEngine, Double?) -> Void) {
+        let token = command.addTarget { @Sendable [weak engine] event in
+            guard let engine else { return .noSuchContent }
+            let position = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime
+            Task { @MainActor in
+                guard engine.current != nil else { return }
+                action(engine, position)
+            }
+            return .success
+        }
+        commands.append(AnyCancellable { command.removeTarget(token) })
+        command.isEnabled = true
+    }
+
+    func update(track: Track, elapsed: Double, duration: Double, isPlaying: Bool) {
+        guard !commands.isEmpty else { return }
+        if trackID != track.id {
+            trackID = track.id
+            info = [
+                MPMediaItemPropertyTitle: track.title,
+                MPMediaItemPropertyArtist: track.artist,
+                MPMediaItemPropertyAlbumTitle: track.album,
+                MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+                MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+            ]
+            loadArtwork(for: track)
+        }
+        // iOS extrapolates elapsed time from the rate between transport events.
+        info[MPMediaItemPropertyPlaybackDuration] = duration
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func loadArtwork(for track: Track) {
+        artworkTask?.cancel()
+        let url = LibraryFiles.artworkURL(for: track)
+        artworkTask = Task.detached(priority: .utility) { [weak self] in
+            guard let data = try? Data(contentsOf: url), !Task.isCancelled else { return }
+            await self?.installArtwork(data, for: track.id)
+        }
+    }
+
+    private func installArtwork(_ data: Data, for id: UUID) {
+        guard trackID == id, let image = UIImage(data: data) else { return }
+        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { @Sendable size in
+            guard size.width > 0, size.height > 0 else { return image }
+            return image.preparingThumbnail(of: size) ?? image
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    func clear() {
+        guard !commands.isEmpty else { return }
+        artworkTask?.cancel()
+        artworkTask = nil
+        commands.removeAll()
+        trackID = nil
+        info.removeAll()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+}

@@ -1,0 +1,38 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    tags:
+      - 'ios-build-*'
+  workflow_dispatch:
+    inputs:
+      carplay:
+        description: Include the CarPlay scene (requires Apple CarPlay Audio approval and a matching profile to sign)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run simulator tests and package the iPhone build
+        env:
+          CARPLAY: ${{ inputs.carplay && '1' || '0' }}
+        run: bash scripts/build-ios.sh
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ inputs.carplay && 'build/BearMusic-CarPlay-unsigned.ipa' || 'build/BearMusic-unsigned.ipa' }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

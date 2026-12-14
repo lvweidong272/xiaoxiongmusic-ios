@@ -1,0 +1,27 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+// Portable tests use the same sources that the iOS application compiles in Xcode.
+let package = Package(
+    name: "BearCore",
+    platforms: [.macOS(.v13), .iOS(.v17)],
+    targets: [
+        .target(
+            name: "BearCore",
+            path: "BearMusic",
+            exclude: [
+                "BearMusicApp.swift", "Assets.xcassets", "Car", "Resources", "Services", "Views",
+                "Playback/PlayerEngine.swift", "Playback/NowPlayingController.swift",
+                "Playback/WaveformStore.swift"
+            ],
+            sources: ["Core", "Playback/WaveformEnvelope.swift"]
+        ),
+        .testTarget(
+            name: "BearCoreTests",
+            dependencies: ["BearCore"],
+            path: "Tests",
+            exclude: ["PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift"],
+            sources: ["Core", "WaveformTests.swift"]
+        )
+    ]
+)
