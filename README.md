@@ -22,7 +22,7 @@
 4. 成功后从该次运行的 **Artifacts** 下载 `BearMusic-unsigned.ipa`。构建日志末尾提供 SHA-256。产物默认保留 7 天。
 5. 使用自己的签名工具和适用的描述文件签名后安装。每台设备需满足相应的签名与安装条件。保留相同的应用标识和签名团队有助于后续覆盖升级。
 
-维护者推送 `ios-build-*` 标签也会触发普通版构建。只推送分支不会自动打包。
+维护者推送 `ios-build-*` 标签也会触发普通版构建。只推送分支不会自动打包。**仅在希望公开下载时**使用 `ios-build-preview-*` 标签。预览任务使用 macOS 15 和 Xcode 26.3，成功后在 [GitHub Releases](https://github.com/lvweidong272/xiaoxiongmusic-ios/releases) 公开未签名 IPA、SHA-256 校验文件和可用的模拟器截图。普通构建仅在 Actions 保留产物。
 
 如需在 Mac 本地运行，可用 Xcode 16 或更新版本打开 `BearMusic.xcodeproj`，选择共享方案 **BearMusic**。安装 iOS 17 或更新的模拟器运行时后，也可以在项目根目录运行以下命令。
 

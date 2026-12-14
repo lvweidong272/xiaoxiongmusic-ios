@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/ios-build-preview-') && 'macos-15' || 'macos-26' }}
     timeout-minutes: 35
     steps:
       - name: Check out sources
@@ -24,10 +24,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select the preview toolchain
+        if: startsWith(github.ref, 'refs/tags/ios-build-preview-')
+        run: |
+          echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          echo "CAPTURE_PREVIEW=1" >> "$GITHUB_ENV"
+
       - name: Run simulator tests and package the iPhone build
         env:
           CARPLAY: ${{ inputs.carplay && '1' || '0' }}
-        run: bash scripts/build-ios.sh
+        shell: bash
+        run: |
+          if ! bash scripts/build-ios.sh 2>&1 | tee "$RUNNER_TEMP/xcode.log"; then
+            grep -Ei 'error:|failed \(|test session results|failed to|no compatible|unable to' "$RUNNER_TEMP/xcode.log" \
+              | head -20 | cut -c1-450 | while IFS= read -r issue; do
+                echo "::error::${issue//%/%25}"
+              done
+            exit 1
+          fi
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -36,3 +50,40 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
+
+      - name: Prepare the public preview
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ios-build-preview-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview
+          path: |
+            build/BearMusic-unsigned.ipa
+            build/Player.png
+          if-no-files-found: error
+          retention-days: 1
+
+  preview:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ios-build-preview-')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: preview
+          path: package
+      - name: Publish a verified unsigned preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd package
+          unzip -tq BearMusic-unsigned.ipa
+          sha256sum BearMusic-unsigned.ipa > SHA256SUMS.txt
+          files=(BearMusic-unsigned.ipa SHA256SUMS.txt)
+          if [ -s Player.png ]; then files+=(Player.png); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+            --title "小熊音乐 iOS · 预览版" \
+            --notes "未签名的 iPhone 测试包，支持 iOS 17 及以上，需自行签名。普通版未注册 CarPlay 独立场景。安装前请保留原始音乐文件。" \
+            "${files[@]}"

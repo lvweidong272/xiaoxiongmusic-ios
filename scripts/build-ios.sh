@@ -42,6 +42,16 @@ xcodebuild "${project[@]}" -configuration Debug \
     -destination "platform=iOS Simulator,id=$device" \
     -parallel-testing-enabled NO test
 
+# Only the opt-in preview tag captures the freshly installed app on a hosted simulator.
+if [[ "${CAPTURE_PREVIEW:-0}" == 1 ]]; then
+    if xcrun simctl bootstatus "$device" -b &&
+       xcrun simctl install "$device" "$derived/Build/Products/Debug-iphonesimulator/BearMusic.app" &&
+       xcrun simctl launch --terminate-running-process "$device" com.xiaoxiong.music; then
+        sleep 4
+        xcrun simctl io "$device" screenshot "$output/Player.png" || echo "Screenshot unavailable"
+    fi
+fi
+
 # Keep the normal SwiftUI manifest untouched. Only the device build gets this scene.
 mkdir -p "$output"
 stage=$(mktemp -d "$output/.package.XXXXXX")
