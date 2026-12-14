@@ -84,6 +84,9 @@ struct PlayerScreen: View {
             .environmentObject(store)
             .presentationDragIndicator(.visible)
             .preferredColorScheme(.dark)
+            #if DEBUG && targetEnvironment(simulator)
+            .task { await reportPreview(selection.rawValue) }
+            #endif
         }
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: coverTarget == nil ? [.data] : [.image],
                       allowsMultipleSelection: lyricsTarget == nil && coverTarget == nil) { result in
@@ -119,17 +122,43 @@ struct PlayerScreen: View {
         } message: {
             Text(store.message ?? "")
         }
-        #if DEBUG
-        .onAppear {
-            let args = ProcessInfo.processInfo.arguments
-            if let flag = args.firstIndex(of: "-preview"), args.indices.contains(flag + 1) {
-                let view = args[flag + 1]
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            guard let view = previewPage else { return }
+            // A cold simulator can still be showing the launch storyboard when
+            // simctl returns. Wait for the actual app and the bundled recording.
+            for _ in 0..<180 {
+                if !player.waveform.isEmpty && !store.lyrics.lines.isEmpty { break }
+                try? await Task.sleep(for: .milliseconds(100))
+                if Task.isCancelled { return }
+            }
+            if let panel = PlayerPanel(rawValue: view) {
+                page = panel
+            } else {
                 showingLyrics = view == "lyrics"
-                page = PlayerPanel(rawValue: view)
+                await reportPreview(view)
             }
         }
         #endif
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private var previewPage: String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let flag = args.firstIndex(of: "-preview"), args.indices.contains(flag + 1) else { return nil }
+        let view = args[flag + 1]
+        guard PlayerPanel(rawValue: view) != nil || ["lyrics", "player"].contains(view) else { return nil }
+        return view
+    }
+
+    private func reportPreview(_ name: String) async {
+        guard name == previewPage else { return }
+        try? await Task.sleep(for: .milliseconds(1200))
+        guard !Task.isCancelled else { return }
+        let marker = URL.cachesDirectory.appending(path: "BearMusicPreview." + name)
+        try? Data(name.utf8).write(to: marker, options: .atomic)
+    }
+    #endif
 
     private var background: some View {
         ZStack {
@@ -260,7 +289,7 @@ struct PlayerScreen: View {
                         Text(track.artist.isEmpty ? "未知歌手" : track.artist).lineLimit(1)
                         Image(systemName: "chevron.right").font(.caption2.weight(.bold))
                         if track.online != nil && !store.playbackLabel.isEmpty {
-                            Text(store.playbackLabel).font(.caption).lineLimit(1)
+                            Text(store.switchingQuality ? "正在切换音质…" : store.playbackLabel).font(.caption).lineLimit(1)
                                 .foregroundStyle(Color.polarMint).minimumScaleFactor(0.8)
                         }
                     }.font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.78))

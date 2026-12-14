@@ -45,7 +45,7 @@ struct WaveformView: View {
                     if fraction < 1 {
                         var future = context
                         future.clip(to: Path(CGRect(x: progress, y: 0, width: size.width - progress, height: size.height)))
-                        future.fill(path, with: .color(.midnight.opacity(0.54)))
+                        future.fill(path, with: .color(.midnight.opacity(0.36)))
                     }
                     var glow = context
                     glow.clip(to: Path(CGRect(x: 0, y: 0, width: progress, height: size.height)))

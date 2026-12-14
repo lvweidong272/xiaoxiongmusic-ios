@@ -14,6 +14,7 @@ final class MusicStore: ObservableObject {
     @Published private(set) var isImporting = false
     @Published private(set) var resolving = false
     @Published private(set) var playbackLabel = ""
+    @Published private(set) var switchingQuality = false
     @Published private(set) var playbackError: String?
     @Published private(set) var artworkRevision = 0
     @Published private(set) var radioMode: RadioMode?
@@ -273,6 +274,7 @@ final class MusicStore: ObservableObject {
 
     private func activate(autoplay: Bool = true, ignoring badURL: URL? = nil, automaticSkips: Int = 0) {
         resolveTask?.cancel()
+        switchingQuality = false
         cachingTask?.cancel()
         preloadTask?.cancel()
         repairTask?.cancel()
@@ -508,9 +510,24 @@ final class MusicStore: ObservableObject {
         if old.quality != config.quality || old.lines != config.lines || old.audioEndpoint != config.audioEndpoint {
             PlaybackResolver.invalidateChecks()
             invalidatePreload()
+            if switchingQuality { resolveTask?.cancel(); switchingQuality = false }
             let activeSource = currentAudio?.source ?? library.current?.online?.source
             let disabled = !config.active.contains(where: { $0.id == activeSource })
-            if old.quality != config.quality { cachedQueue = false }
+            if old.quality != config.quality, old.lines == config.lines, old.audioEndpoint == config.audioEndpoint,
+               let current = library.current, let song = current.online, let audio = currentAudio, !resolving {
+                // A preference must not turn "已缓存" into a network queue or
+                // interrupt a fixed-quality stream just to request the same URL.
+                let canChoose = config.endpointSources.contains(song.source) ||
+                    lx.sources[song.source] != nil || lx.sources[audio.source] != nil
+                if cachedQueue || (!audio.cached && audio.quality == "native" && !canChoose) {
+                    updatePreload()
+                    return
+                }
+                if player.wantsPlayback && !disabled {
+                    switchQuality(for: current, from: audio)
+                    return
+                }
+            }
             let needsSwitch = old.quality != config.quality || old.audioEndpoint != config.audioEndpoint || disabled || resolving
             if needsSwitch, library.current?.online != nil, player.wantsPlayback || resolving {
                 savePosition()
@@ -522,7 +539,36 @@ final class MusicStore: ObservableObject {
         updatePreload()
     }
 
+    private func switchQuality(for track: Track, from playing: ResolvedAudio) {
+        resolveTask?.cancel()
+        switchingQuality = true
+        resolveTask = Task { [weak self] in
+            guard let self else { return }
+            // Keep the old recording audible until the replacement returns
+            // recognizable audio. Taking the position here would rewind on slow links.
+            let replacement = try? await PlaybackResolver.find(track, config: self.settings, lx: self.lx,
+                constrained: self.conserveData, offline: self.connection.offline, pool: self.catalogMatches)
+            guard !Task.isCancelled else { return }
+            self.switchingQuality = false
+            guard let current = self.library.current, current.id == track.id, self.player.current?.id == track.id else { return }
+            guard self.player.wantsPlayback else { self.deferredQualitySwitch = true; return }
+            guard let replacement else {
+                self.message = "暂时无法取得新音质，继续播放当前版本。"
+                self.updatePreload()
+                return
+            }
+            guard replacement.url != playing.url || replacement.quality != playing.quality else {
+                self.updatePreload()
+                return
+            }
+            self.cachingTask?.cancel()
+            self.savePosition()
+            self.begin(current, audio: replacement)
+        }
+    }
+
     func sourceChanged() {
+        if switchingQuality { resolveTask?.cancel(); switchingQuality = false }
         PlaybackResolver.invalidateChecks()
         invalidatePreload()
         if library.current?.online != nil, resolving || player.wantsPlayback || playbackError != nil {

@@ -44,19 +44,26 @@ xcodebuild "${project[@]}" -configuration Debug \
 
 # Only the opt-in preview tag captures the freshly installed app on a hosted simulator.
 if [[ "${CAPTURE_PREVIEW:-0}" == 1 ]]; then
-    if xcrun simctl bootstatus "$device" -b &&
-       xcrun simctl install "$device" "$derived/Build/Products/Debug-iphonesimulator/BearMusic.app" &&
-       xcrun simctl launch --terminate-running-process "$device" com.xiaoxiong.music; then
-        sleep 4
-        xcrun simctl io "$device" screenshot "$output/Player.png" || echo "Screenshot unavailable"
-        for view in Sources Radio Library Lyrics Search; do
-            name=$(echo "$view" | tr '[:upper:]' '[:lower:]')
-            if xcrun simctl launch --terminate-running-process "$device" com.xiaoxiong.music -preview "$name"; then
-                sleep 3
-                xcrun simctl io "$device" screenshot "$output/$view.png" || echo "Screenshot unavailable"
-            fi
+    xcrun simctl bootstatus "$device" -b
+    xcrun simctl install "$device" "$derived/Build/Products/Debug-iphonesimulator/BearMusic.app"
+    container=$(xcrun simctl get_app_container "$device" com.xiaoxiong.music data)
+    [[ -d "$container/Library" ]]
+    for view in Player Sources Radio Library Lyrics Search; do
+        name=$(echo "$view" | tr '[:upper:]' '[:lower:]')
+        marker="$container/Library/Caches/BearMusicPreview.$name"
+        rm -f "$marker"
+        xcrun simctl launch --terminate-running-process "$device" com.xiaoxiong.music -preview "$name"
+        for ((attempt=0; attempt<65; attempt++)); do
+            if [[ -s "$marker" ]]; then break; fi
+            sleep 1
         done
-    fi
+        if [[ ! -s "$marker" ]]; then
+            echo "Expected $name preview to be ready before capture" >&2
+            exit 1
+        fi
+        sleep 2
+        xcrun simctl io "$device" screenshot "$output/$view.png"
+    done
 fi
 
 # Keep the normal SwiftUI manifest untouched. Only the device build gets this scene.
