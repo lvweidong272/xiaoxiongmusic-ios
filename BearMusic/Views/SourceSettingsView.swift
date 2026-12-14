@@ -294,7 +294,7 @@ struct SourceSettingsView: View {
             if store.settings.active.isEmpty {
                 note("已关闭所有线路。开启至少一条线路后才能在线搜索。")
             } else {
-                note("搜索会把关键词发送给已选平台。测试结果只反映当前连接情况，能否完整播放取决于提供方授权和可用音源。")
+                note("测试的是目录搜索。没有直接音频的线路会尝试匹配其他已开启线路的同一录音。完整播放取决于提供方授权。")
             }
         }
     }
@@ -320,7 +320,7 @@ struct SourceSettingsView: View {
                 note("音质选项用于支持分级的音源。固定直链显示「源端音质」，无法强制提高码率。")
                 Divider()
                 Toggle("智能预加载", isOn: binding(\.preload))
-                note("提前准备下一首歌，联网时可能额外消耗流量。")
+                note("先保证当前歌曲播放，再准备下一首。低数据模式或离线时只预加载本地和已缓存歌曲。")
                 Divider()
                 Toggle("自动补全歌曲信息", isOn: binding(\.repair))
                 note("允许使用歌名、歌手等信息向在线服务查询缺失的歌曲资料。")

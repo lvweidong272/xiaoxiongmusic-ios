@@ -66,6 +66,45 @@ final class RadioTests: XCTestCase {
         XCTAssertEqual(Set(library.radio(.discovery).map(\.id)), [local.id, cached.id, remote.id])
     }
 
+    func testPreloadAndAdvanceAgreeWhenSignalDropsOrFavoritesChange() {
+        var library = MusicLibrary()
+        let playing = song("Playing"), local = song("Local")
+        var remote = song("Remote")
+        remote.online = OnlineSong(source: "kw", songID: "1")
+        remote.queueOnly = true
+        var cached = song("Cached")
+        cached.online = OnlineSong(source: "wy", songID: "2")
+        let queue = [playing, remote, cached, local]
+        library.add(queue)
+        library.select(playing, in: queue)
+        XCTAssertEqual(library.nextPlayable(in: .personal, automatic: true, offlineCache: nil)?.id, remote.id)
+        XCTAssertEqual(library.nextPlayable(in: .personal, automatic: true, offlineCache: [cached.id])?.id, cached.id)
+        XCTAssertEqual(library.nextPlayable(in: nil, automatic: true, offlineCache: [])?.id, local.id)
+        XCTAssertEqual(library.current?.id, playing.id)
+        XCTAssertFalse(library.collection.contains { $0.id == remote.id })
+        library.toggleFavorite(cached)
+        library.toggleFavorite(local)
+        XCTAssertEqual(library.nextPlayable(in: .favorites, automatic: false, offlineCache: nil)?.id, cached.id)
+        library.toggleFavorite(cached)
+        XCTAssertEqual(library.nextPlayable(in: .favorites, automatic: false, offlineCache: nil)?.id, local.id)
+        library.toggleDislike(local)
+        XCTAssertNil(library.nextPlayable(in: .favorites, automatic: false, offlineCache: nil))
+        XCTAssertNil(library.nextPlayable(in: .dj, automatic: false, offlineCache: []))
+    }
+
+    func testSingleRepeatDoesNotOverrideRadioDislikesOnManualSkip() {
+        let a = song("Playing"), b = song("Skipped"), c = song("Allowed")
+        var library = MusicLibrary()
+        library.add([a,b,c])
+        library.setMode(.single)
+        library.toggleDislike(b)
+        XCTAssertEqual(library.nextPlayable(in: .dj, automatic: true, offlineCache: nil)?.id, a.id)
+        XCTAssertEqual(library.nextPlayable(in: .dj, automatic: false, offlineCache: nil)?.id, c.id)
+        XCTAssertEqual(library.nextPlayable(in: nil, automatic: false, offlineCache: nil)?.id, b.id)
+        library.toggleDislike(a)
+        XCTAssertNil(library.nextPlayable(in: .dj, automatic: true, offlineCache: nil))
+    }
+
     func testSeededMixIsReproducibleAndFreshForDifferentDraws() {
         var library = MusicLibrary()
         library.add((1...20).map { song("Title \($0)") })

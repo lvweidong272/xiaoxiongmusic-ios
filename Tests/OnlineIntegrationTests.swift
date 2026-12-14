@@ -166,11 +166,35 @@ final class OnlineIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let cache = AudioCache(directory: dir)
-        let selected = song("wy")
+        // Use an actual script, recording ID and requested level on the way
+        // to AVPlayer. The fixture and the audio are both owned by this app.
+        let selected = song("kw")
+        let lx = LXSource(directory: dir.appendingPathComponent("fixture-source"))
+        let fixture = """
+        /** @name Original recording */
+        const { EVENT_NAMES, on, send } = lx;
+        on(EVENT_NAMES.request, async ({ source, action, info }) => {
+            if (source !== 'kw' || action !== 'musicUrl' || info.musicInfo.songmid !== '42' || info.type !== '320k')
+                throw Error('Unexpected request');
+            return '\(path)';
+        });
+        send(EVENT_NAMES.inited, {sources: {
+            kw: {type: 'music', actions: ['musicUrl'], qualitys: ['320k']}
+        }});
+        """
+        try await lx.install(fixture)
+        var config = SourceConfig()
+        config.lines = config.lines.filter { $0.id == "kw" }
+        config.cacheMB = 0
+        let resolved = try await PlaybackResolver.find(selected, config: config, lx: lx,
+                                                       constrained: false, offline: false)
+        XCTAssertEqual(resolved.url, checked)
+        XCTAssertEqual(resolved.source, "kw")
+        XCTAssertEqual(resolved.quality, "exhigh")
         let engine = PlayerEngine()
         defer { engine.stop(); engine.removeWaveformCache(for: selected) }
-        engine.preload(selected, url: checked)
-        engine.play(selected, url: checked)
+        engine.preload(selected, url: resolved.url)
+        engine.play(selected, url: resolved.url)
         let deadline = ContinuousClock.now + .seconds(25)
         while engine.elapsed < 0.12, engine.errorMessage == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(100))
@@ -180,8 +204,8 @@ final class OnlineIntegrationTests: XCTestCase {
         XCTAssertFalse(engine.isPlaying)
         engine.seek(to: 10)
         XCTAssertEqual(engine.elapsed, 10, accuracy: 0.2)
-        let copy = try await cache.fetch(checked, id: selected.id, level: "native", limitMB: 32)
-        let hit = await cache.cached(selected.id, level: "native")
+        let copy = try await cache.fetch(resolved.url, id: selected.id, level: resolved.quality, limitMB: 32)
+        let hit = await cache.cached(selected.id, level: resolved.quality)
         XCTAssertEqual(hit, copy)
         let file = try AVAudioFile(forReading: copy)
         XCTAssertEqual(Double(file.length) / file.fileFormat.sampleRate, 48, accuracy: 0.1)
@@ -193,6 +217,6 @@ final class OnlineIntegrationTests: XCTestCase {
         XCTAssertEqual(engine.waveform.count, WaveformEnvelope.resolution)
         XCTAssertFalse(engine.isPlaying)
         XCTAssertEqual(engine.elapsed, 10, accuracy: 0.2)
-        print("Fixture check passed: HTTPS playback, pause, seek, offline cache and waveform")
+        print("Fixture check passed: LX install, auto quality, HTTPS playback, pause, seek, offline cache and waveform")
     }
 }

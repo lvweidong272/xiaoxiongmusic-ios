@@ -16,6 +16,24 @@ enum RadioMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 extension MusicLibrary {
+    /// The player and its preloader must agree after a negative vote, a removed
+    /// favorite or a switch to offline listening. Inspect a copy so that skipping
+    /// a temporary suggestion does not add it to the permanent collection.
+    func nextPlayable(in station: RadioMode?, automatic: Bool, offlineCache: Set<UUID>?) -> Track? {
+        guard station != nil || offlineCache != nil else { return track(queue.nextID(automatic: automatic)) }
+        var cursor = queue
+        let repeated = automatic && cursor.mode == .single
+        let count = repeated ? 1 : max(1, cursor.ids.count - 1)
+        for _ in 0..<count {
+            guard let item = track(cursor.advance(automatic: automatic)) else { return nil }
+            if station != nil && isDisliked(item) { continue }
+            if station == .favorites && !isFavorite(item) { continue }
+            if let offlineCache, item.online != nil, !offlineCache.contains(item.id) { continue }
+            return item
+        }
+        return nil
+    }
+
     func radio(_ mode: RadioMode, count: Int = 30, offlineCache: Set<UUID>? = nil) -> [Track] {
         var random = SystemRandomNumberGenerator()
         return radio(mode, count: count, now: Date(), using: &random, offlineCache: offlineCache)

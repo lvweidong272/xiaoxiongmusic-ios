@@ -5,9 +5,10 @@ struct LibraryView: View {
     let page: LibraryPage
     @ObservedObject var player: PlayerEngine
     @Environment(\.dismiss) private var dismiss
+    @State private var path: [LibrarySection] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             screen(page == .library ? .home : .queue)
                 .navigationDestination(for: LibrarySection.self) { section in
                     screen(section)
@@ -18,7 +19,8 @@ struct LibraryView: View {
     }
 
     private func screen(_ section: LibrarySection) -> some View {
-        LibraryScreen(section: section, currentID: player.current?.id, playing: player.isPlaying, close: dismiss)
+        LibraryScreen(section: section, currentID: player.current?.id, playing: player.isPlaying, close: dismiss,
+                      open: { path.append($0) })
     }
 }
 
@@ -50,7 +52,7 @@ private enum LibrarySection: Hashable {
         case .disliked: return (library.tracks.reversed().filter(library.isDisliked), [:])
         case .history: return (library.history, [:])
         case .picks:
-            let ranked = RecommendationEngine.rank(library.tracks, stats: library.stats)
+            let ranked = RecommendationEngine.rank(library.collection, stats: library.stats)
             return (ranked.map(\.track), Dictionary(uniqueKeysWithValues: ranked.map { ($0.id, $0.reason) }))
         case .playlist(let id):
             guard let list = library.playlists.first(where: { $0.id == id }) else { return ([], [:]) }
@@ -76,6 +78,7 @@ private struct LibraryScreen: View {
     let currentID: UUID?
     let playing: Bool
     let close: DismissAction
+    let open: (LibrarySection) -> Void
     @EnvironmentObject private var store: MusicStore
     @Environment(\.dismiss) private var back
     @State private var search = ""
@@ -276,7 +279,7 @@ private struct LibraryScreen: View {
     }
 
     private func shortcut(_ target: LibrarySection, icon: String, accent: Color, count: Int) -> some View {
-        NavigationLink(value: target) {
+        Button { open(target) } label: {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Image(systemName: icon).font(.title2.bold()).foregroundStyle(accent)
@@ -300,7 +303,7 @@ private struct LibraryScreen: View {
     }
 
     private func link(_ target: LibrarySection, icon: String, count: Int?) -> some View {
-        NavigationLink(value: target) {
+        Button { open(target) } label: {
             HStack(spacing: 8) {
                 Image(systemName: icon).foregroundStyle(Color.polarMint).frame(width: 20)
                 Text(target.title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
@@ -605,7 +608,7 @@ private struct ListeningCard: View {
     private var artwork: [Track] {
         var covers = Array(library.history.prefix(3))
         guard covers.count < 3 else { return covers }
-        for track in library.tracks.reversed() where !covers.contains(where: { $0.id == track.id }) {
+        for track in library.collection.reversed() where !covers.contains(where: { $0.id == track.id }) {
             covers.append(track)
             if covers.count == 3 { break }
         }

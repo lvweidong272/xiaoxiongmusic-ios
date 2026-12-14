@@ -204,6 +204,11 @@ final class MusicStore: ObservableObject {
         activate()
     }
 
+    private func upcoming(automatic: Bool = true) -> Track? {
+        let available = connection.offline || cachedQueue ? cachedIDs : nil
+        return library.nextPlayable(in: radioMode, automatic: automatic, offlineCache: available)
+    }
+
     func next(automatic: Bool = false) {
         if !automatic { cancelStation() }
         recordExit(completed: automatic)
@@ -212,15 +217,16 @@ final class MusicStore: ObservableObject {
             startRadio(mode, mood: radioMood)
             return
         }
-        library.advance(automatic: automatic)
-        if radioMode != nil && library.queue.mode != .single {
-            for _ in 0..<library.queue.ids.count {
-                guard let item = library.current, library.isDisliked(item) ||
-                    (radioMode == .favorites && !library.isFavorite(item)) else { break }
-                library.advance()
-            }
+        if let item = upcoming(automatic: automatic) {
+            library.select(item)
+        } else if let mode = radioMode {
+            startRadio(mode, mood: radioMood)
+            return
+        } else {
+            library.advance(automatic: automatic)
         }
-        activate(automaticSkips: automatic ? min(3, max(0, library.queue.ids.count - 1)) : 0)
+        let skipUnavailable = (automatic || radioMode != nil) && library.queue.mode != .single
+        activate(automaticSkips: skipUnavailable ? min(3, max(0, library.queue.ids.count - 1)) : 0)
     }
 
     func cycleMode() {
@@ -237,6 +243,7 @@ final class MusicStore: ObservableObject {
         guard let item = saved(track) ?? collect([track]).first else { return }
         library.toggleFavorite(item)
         player.refreshFeedback()
+        if radioMode == .favorites { updatePreload() }
         savePosition()
     }
 
@@ -246,8 +253,10 @@ final class MusicStore: ObservableObject {
         player.refreshFeedback()
         savePosition()
         if library.isDisliked(item), library.current?.id == item.id, radioMode != nil {
-            if library.queue.ids.count > 1 { next() }
-            else if let radioMode { startRadio(radioMode, mood: radioMood) }
+            if player.wantsPlayback { player.pause() }
+            next()
+        } else if radioMode != nil {
+            updatePreload()
         }
     }
 
@@ -333,8 +342,9 @@ final class MusicStore: ObservableObject {
                     guard !Task.isCancelled, self.library.current?.id == track.id else { return }
                     self.resolving = false
                     self.playbackLabel = ""
-                    if automaticSkips > 0, self.library.queue.mode != .single, !self.connection.offline {
-                        self.library.advance()
+                    if automaticSkips > 0, self.library.queue.mode != .single,
+                       let next = self.upcoming(automatic: false), next.id != track.id {
+                        self.library.select(next)
                         self.activate(automaticSkips: automaticSkips - 1)
                         return
                     }
@@ -406,7 +416,7 @@ final class MusicStore: ObservableObject {
     }
 
     private func updatePreload() {
-        guard settings.preload, let track = library.track(library.queue.nextID()),
+        guard settings.preload, let track = upcoming(),
               track.id != player.current?.id, player.current?.id == library.current?.id else {
             invalidatePreload()
             return
@@ -431,7 +441,7 @@ final class MusicStore: ObservableObject {
                   let audio = try? await PlaybackResolver.find(track, config: self.settings, lx: self.lx,
                         constrained: self.conserveData, offline: filesOnly || self.connection.offline || self.cachedQueue || self.conserveData,
                         pool: self.catalogMatches),
-                  !Task.isCancelled, self.library.queue.nextID() == track.id,
+                  !Task.isCancelled, self.upcoming()?.id == track.id,
                   StreamPolicy.permitsPreload(cached: audio.cached, offline: self.connection.offline,
                                               limited: self.conserveData, cachedOnly: self.cachedQueue) else { return }
             self.prefetched = (track.id, audio, Date().addingTimeInterval(300))
@@ -652,7 +662,19 @@ final class MusicStore: ObservableObject {
         tuning = true
         stationTask = Task { [weak self] in
             guard let self else { return }
-            let result = (try? await CatalogSearch.search(seed, source: source.id)) ?? []
+            let result: [Track]
+            do {
+                result = try await CatalogSearch.search(seed, source: source.id)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.tuning = false
+                if !local.isEmpty {
+                    self.tune(local, mode: mode, mood: mood)
+                } else {
+                    self.message = "暂时无法从\(source.name)获取歌曲，已保留当前队列。请稍后重试，或去「我的」听本地和已缓存的歌。"
+                }
+                return
+            }
             guard !Task.isCancelled else { return }
             let rejected = self.library.collection.filter(self.library.isDisliked)
             var fresh = result.filter { song in

@@ -100,7 +100,14 @@ struct SearchView: View {
         }
         .preferredColorScheme(.dark)
         .tint(.polarMint)
-        .onAppear { if term.isEmpty { editing = true } }
+        .onAppear {
+            #if DEBUG && targetEnvironment(simulator)
+            // Avoid covering the search shortcuts with the simulator's
+            // first-run system keyboard tutorial in release screenshots.
+            if ProcessInfo.processInfo.arguments.contains("-preview") { return }
+            #endif
+            if term.isEmpty { editing = true }
+        }
         .onDisappear { resetChecks() }
         .onReceive(store.lx.$sources) { sources in
             lxSources = Set(sources.keys)
@@ -234,6 +241,9 @@ struct SearchView: View {
                 }
             }.padding(.vertical, 10)
             if scope != .local { sourceHint }
+            if scope != .local && !lines.isEmpty {
+                quickSearch
+            }
             let artists = suggestions
             if !artists.isEmpty {
                 Text("来自你的音乐库").font(.headline)
@@ -259,10 +269,37 @@ struct SearchView: View {
         }.padding(.top, 8)
     }
 
+    private var quickSearch: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("试试这些曲风").font(.headline)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 9)], spacing: 9) {
+                ForEach(["华语民谣", "电子舞曲", "夜跑", "钢琴曲", "松弛爵士", "复古迪斯科"], id: \.self) { keyword in
+                    Button {
+                        enter(keyword)
+                        submit()
+                    } label: {
+                        Text(keyword)
+                            .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity, minHeight: 45)
+                            .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 12))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("搜索相关音乐")
+                }
+            }
+        }
+    }
+
     private var suggestions: [Track] {
         var artists = Set<String>()
         var tracks = [Track]()
-        for track in store.library.tracks where scope != .local || track.online == nil {
+        let library = store.library
+        let collection = library.collection.reversed()
+        var candidates = Array(library.history.prefix(16))
+        candidates.append(contentsOf: collection.filter(library.isFavorite))
+        candidates.append(contentsOf: collection)
+        for track in candidates where (scope != .local || track.online == nil) && !library.isDisliked(track) {
             let name = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty, name != "未知歌手", artists.insert(name).inserted {
                 tracks.append(track)
@@ -438,7 +475,7 @@ struct SearchView: View {
         } else if canPlay.isEmpty {
             text = "已选线路仅提供搜索。请启用小云源，或在音源设置中添加可播放的线路。"
         } else if canPlay.count < ids.count {
-            text = "标有「仅搜索」的结果会尝试匹配其他线路。能否播放取决于音源。"
+            text = "点「查找可播」可检查音频。跨线路播放时，会核对歌名、歌手和时长。"
         } else {
             text = "搜索结果来自已启用的线路，能否播放取决于音源。"
         }
