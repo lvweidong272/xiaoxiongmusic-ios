@@ -10,7 +10,7 @@ struct BearMusicApp: App {
             AppNavigation()
                 .environmentObject(store)
                 .preferredColorScheme(.dark)
-                .tint(.polarMint)
+                .tint(.paper)
         }
         .onChange(of: phase) { _, phase in
             if phase == .background { store.savePosition() }

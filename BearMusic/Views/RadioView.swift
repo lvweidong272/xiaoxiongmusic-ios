@@ -2,62 +2,43 @@ import SwiftUI
 
 struct RadioView: View {
     @EnvironmentObject private var store: MusicStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var textSize
-    @State private var selection: RadioMode?
     @State private var keyword = ""
     @State private var editingTaste = false
     @FocusState private var editingKeyword: Bool
 
-    private var mode: RadioMode { selection ?? store.radioMode ?? .personal }
     private var term: String { keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var favorites: Int { store.library.stats.values.filter(\.isFavorite).count }
     private var taste: RadioTaste { store.settings.radioTaste ?? RadioTaste() }
-    private var canPlay: Bool { mode != .favorites || favorites > 0 }
-    private var continuingMood: String? {
-        guard mode == store.radioMode, mode == .dj || mode == .discovery,
-              let mood = store.radioMood, !mood.isEmpty else { return nil }
-        return mood
-    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 25) {
-                VStack(spacing: 16) {
-                    station
-                    modes
-                }
-                tasteSummary
-                if let track = store.library.current {
-                    current(track)
-                }
+            VStack(alignment: .leading, spacing: 22) {
+                searchButton
+                station
                 moodPicker
-                customStation
                 RadioPicks()
+                customStation
             }
             .padding(.horizontal, MusicStyle.gutter)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background {
-            ZStack(alignment: .top) {
-                Color.midnight
-                LinearGradient(colors: [mode.tint.opacity(0.13), .clear],
-                               startPoint: .topLeading, endPoint: .bottom)
-                    .frame(height: 420)
-            }
-            .ignoresSafeArea()
-        }
+        .scrollBounceBehavior(.always, axes: .vertical)
+        .refreshable { await openSearch() }
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle("发现")
-        .navigationBarTitleDisplayMode(.inline)
-        .preferredColorScheme(.dark)
-        .tint(.polarMint)
-        .navigationDestination(isPresented: $editingTaste) {
-            RadioTasteEditor(initial: taste) { value in
-                var settings = store.settings
-                settings.radioTaste = value
-                store.configure(settings)
+        .navigationBarTitleDisplayMode(.large)
+        .sheet(isPresented: $editingTaste) {
+            NavigationStack {
+                RadioTasteEditor(initial: taste) { value in
+                    var settings = store.settings
+                    settings.radioTaste = value
+                    store.configure(settings)
+                }
             }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(.black)
         }
         .alert("小熊音乐", isPresented: Binding(
             get: { !editingTaste && store.message != nil }, set: { if !$0 { store.message = nil } }
@@ -68,255 +49,126 @@ struct RadioView: View {
         }
     }
 
-    private var tasteSummary: some View {
-        let styles = taste.choices
-        let fresh = Int((taste.ratio * 100).rounded())
-        return Button {
-            editingKeyword = false
-            editingTaste = true
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(Color.polarMint)
-                    .frame(width: 42, height: 42)
-                    .background(Color.polarMint.opacity(0.09), in: Circle())
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(styles.isEmpty ? "挑几种喜欢的曲风" : styles.joined(separator: " · "))
-                        .font(.subheadline.bold()).lineLimit(1)
-                    Text("熟悉 \(100 - fresh)%   ·   新鲜 \(fresh)%")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Text("调口味").font(.caption.bold()).foregroundStyle(Color.polarMint)
-                Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
+    @MainActor private func openSearch() {
+        guard store.path.last == .radio, !editingTaste else { return }
+        editingKeyword = false
+        store.path.append(.search(""))
+    }
+
+    private var searchButton: some View {
+        Button(action: openSearch) {
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass")
+                Text("搜索歌曲、歌手、专辑").font(.subheadline)
             }
-            .padding(14)
-            .glassCard(.polarMint)
-            .overlay(alignment: .bottomLeading) {
-                GeometryReader { geo in
-                    Capsule().fill(Color.polarMint.opacity(0.7))
-                        .frame(width: geo.size.width * CGFloat(taste.ratio))
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .background(Color.berry.opacity(0.6), in: Capsule())
-                }
-                .frame(height: 3)
-                .padding(.horizontal, 18)
-                .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
+            .foregroundStyle(Color.muted)
+            .padding(.horizontal, 13)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .charcoalCard(radius: 12)
         }
-        .buttonStyle(PlayerPressStyle(haptic: true))
-        .accessibilityHint("选择喜欢的曲风，调整熟悉歌曲和新歌的比例")
+        .buttonStyle(PlayerPressStyle(pressedScale: 0.99))
     }
 
     private var station: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(continuingMood ?? "小熊电台", systemImage: "dot.radiowaves.left.and.right")
-                .font(.caption.bold()).foregroundStyle(mode.tint)
-                .lineLimit(1)
-            Text(mode.title)
-                .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                .lineLimit(1).minimumScaleFactor(0.7)
-                .contentTransition(.opacity)
-            Text(description)
-                .font(.subheadline).foregroundStyle(.white.opacity(0.78))
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                if let continuingMood { store.startRadio(mode, mood: continuingMood) }
-                else { store.startRadio(mode) }
-                store.path.removeAll()
-            } label: {
-                Label(mode == store.radioMode ? "换一组歌" : "开始收听", systemImage: "play.fill")
-                    .font(.subheadline.bold()).foregroundStyle(Color.midnight)
-                    .padding(.horizontal, 18)
-                    .frame(minHeight: 46)
-                    .background(mode.tint, in: Capsule())
+        VStack(alignment: .leading, spacing: 4) {
+            Text("私人电台").font(.title2.bold()).foregroundStyle(.white)
+            Spacer(minLength: 30)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { stationButtons }
+                VStack(alignment: .leading, spacing: 4) { stationButtons }
             }
-            .buttonStyle(PlayerPressStyle(haptic: true))
-            .disabled(!canPlay)
-            .opacity(canPlay ? 1 : 0.45)
-            .padding(.top, 4)
         }
-        .padding(.trailing, textSize.isAccessibilitySize ? 0 : 107)
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .frame(maxWidth: .infinity, minHeight: 156, alignment: .leading)
         .background {
-            ZStack(alignment: .trailing) {
-                LinearGradient(colors: [mode.tint.opacity(0.22), .indigo.opacity(0.26), mode.tint.opacity(0.27)],
-                               startPoint: .bottomLeading, endPoint: .topTrailing)
+            GeometryReader { geo in
                 if !textSize.isAccessibilitySize {
-                    RadioDisc(track: store.library.current, tint: mode.tint)
-                        .frame(width: 174, height: 174)
-                        .rotationEffect(.degrees(reduceMotion ? 0 : discAngle))
-                        .offset(x: 47)
+                    let size = min(130, geo.size.width * 0.37, max(72, geo.size.width - 210))
+                    RadioDisc()
+                        .frame(width: size, height: size)
+                        .position(x: geo.size.width - size / 2 - 16, y: geo.size.height / 2)
                 }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(MusicStyle.rim)
-        }
+        .charcoalCard(radius: 16)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var discAngle: Double {
-        switch mode {
-        case .personal: return -8
-        case .discovery: return 12
-        case .favorites: return -16
-        case .dj: return 18
-        }
-    }
-
-    private var description: String {
-        switch mode {
-        case .personal:
-            if let style = taste.choices.first {
-                return "优先找\(style)的歌，再参考你喜欢、听完和跳过的曲目。"
+    @ViewBuilder private var stationButtons: some View {
+        Button { play(.personal) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "play.fill").font(.caption)
+                Text("开始收听").font(MusicStyle.label)
             }
-            return "选几种曲风，也可以直接听。喜欢和跳过都会影响下一组。"
-        case .discovery:
-            return "从熟悉的歌手和曲风出发，优先听没播过的歌。"
-        case .favorites:
-            return favorites == 0 ? "点亮歌曲旁的爱心，就能从这里开始播放。" : "从你喜欢的 \(favorites) 首歌里，重新排一组。"
-        case .dj:
-            return "优先动感曲目，按歌手与相近曲风安排播放顺序。"
-        }
-    }
-
-    private var modes: some View {
-        let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 8),
-                            count: textSize.isAccessibilitySize ? 2 : 4)
-        return LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(RadioMode.allCases) { choice in
-                let selected = choice == mode
-                Button {
-                    editingKeyword = false
-                    withAnimation(reduceMotion ? nil : MusicStyle.spring) { selection = choice }
-                } label: {
-                    VStack(spacing: 8) {
-                        Image(systemName: choice.symbol)
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(selected ? choice.tint : Color.white.opacity(0.63))
-                            .scaleEffect(selected && !reduceMotion ? 1.12 : 1)
-                            .shadow(color: choice.tint.opacity(selected ? 0.52 : 0), radius: 9)
-                            .frame(height: 25)
-                        Text(choice.title).font(.caption.weight(.medium))
-                            .foregroundStyle(selected ? Color.white : .white.opacity(0.7))
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                    }
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity)
-                    .background(selected ? choice.tint.opacity(0.12) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 15))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 15)
-                            .stroke(selected ? choice.tint.opacity(0.54) : .white.opacity(0.09))
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PlayerPressStyle(haptic: true))
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityHint("切换电台模式")
-            }
-        }
-    }
-
-    private func current(_ track: Track) -> some View {
-        let liked = store.library.isFavorite(track)
-        let muted = store.library.isDisliked(track)
-        let source = [store.radioMode?.title, store.radioMood].compactMap { $0 }.joined(separator: " · ")
-        let reason = store.radioMode == nil ? nil : store.library.radioReason(for: track, taste: taste,
-                                                                              mode: store.radioMode)
-        return HStack(spacing: 8) {
-            ArtworkView(track: track, thumbnail: true)
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .padding(.trailing, 4)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(source.isEmpty ? "当前歌曲" : source)
-                    .font(.caption).foregroundStyle(Color.polarMint)
-                Text(track.title).font(.subheadline.weight(.semibold))
-                Text(muted ? "已移出推荐" : track.artist)
-                    .font(.caption).foregroundStyle(.secondary)
-                if !muted, let reason {
-                    Text(reason).font(.caption2).foregroundStyle(Color.auroraLilac).lineLimit(2)
-                }
-            }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button { store.toggleDislike(track) } label: {
-                Image(systemName: muted ? "hand.thumbsdown.fill" : "hand.thumbsdown")
-                    .foregroundStyle(muted ? Color.auroraLilac : .white.opacity(0.65))
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel(muted ? "恢复推荐" : "不再推荐这首歌")
-            Button { store.toggleFavorite(track) } label: {
-                Image(systemName: liked ? "heart.fill" : "heart")
-                    .foregroundStyle(liked ? Color.berry : .white.opacity(0.75))
-                    .frame(width: 44, height: 44)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-            }
-            .accessibilityLabel(liked ? "取消喜欢" : "喜欢这首歌")
+            .foregroundStyle(.black)
+            .padding(.horizontal, 15).frame(minHeight: 36)
+            .background(Color.sodaMint, in: Capsule())
+            .frame(minHeight: 44)
         }
         .buttonStyle(PlayerPressStyle(haptic: true))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .glassCard(mode.tint, radius: 16)
+        .fixedSize(horizontal: true, vertical: false)
+        Button {
+            editingKeyword = false
+            editingTaste = true
+        } label: {
+            Text("调口味").font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.paper)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(PlayerPressStyle())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func play(_ mode: RadioMode, mood: String? = nil) {
+        editingKeyword = false
+        if mode == .favorites && !store.library.stats.values.contains(where: \.isFavorite) {
+            store.message = "还没有喜欢的歌，点亮歌曲旁的爱心后再来听吧。"
+            return
+        }
+        store.startRadio(mode, mood: mood)
+        store.path.removeAll()
     }
 
     private var moodPicker: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("DJ 选曲").font(.title3.bold())
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 134), spacing: 10)], spacing: 10) {
-                ForEach(RadioMood.allCases, id: \.self) { mood in
-                    let active = store.radioMode == .dj && store.radioMood == mood.rawValue
-                    Button {
-                        store.startRadio(.dj, mood: mood.rawValue)
-                        store.path.removeAll()
-                    } label: {
-                        moodCard(mood, active: active)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("心情与电台").font(.title3.bold())
+                Spacer()
+                Menu {
+                    if let mode = store.radioMode {
+                        Button("换一组 · \(store.radioMood ?? mode.title)") {
+                            play(mode, mood: store.radioMood)
+                        }
                     }
-                    .buttonStyle(PlayerPressStyle(haptic: true))
-                    .accessibilityLabel("播放 DJ 电台，\(mood.rawValue)")
-                    .accessibilityAddTraits(active ? .isSelected : [])
+                    ForEach(RadioMode.allCases) { mode in
+                        Button(mode.title) { play(mode) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                        .foregroundStyle(Color.muted)
+                }
+                .accessibilityLabel("更多电台")
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(RadioMood.allCases, id: \.self) { mood in
+                        Button {
+                            play(mood.mode, mood: mood.mode == .dj ? mood.rawValue : nil)
+                        } label: {
+                            MoodCover(mood: mood)
+                        }
+                        .buttonStyle(PlayerPressStyle(haptic: true))
+                        .accessibilityLabel("播放\(mood.rawValue)")
+                    }
                 }
             }
-            Text("结合曲风和你的听歌偏好排歌，保留原曲节奏。")
-                .font(.footnote).foregroundStyle(.secondary)
+            .scrollClipDisabled()
         }
-    }
-
-    private func moodCard(_ mood: RadioMood, active: Bool) -> some View {
-        HStack(spacing: 9) {
-            Image(systemName: mood.symbol)
-                .foregroundStyle(mood.tint).font(.title3.weight(.semibold))
-                .shadow(color: mood.tint.opacity(0.55), radius: 9)
-                .scaleEffect(active && !reduceMotion ? 1.14 : 1)
-            Text(mood.rawValue)
-                .font(MusicStyle.label).lineLimit(1).minimumScaleFactor(0.8)
-            Spacer(minLength: 1)
-            Image(systemName: active ? "waveform" : "play.fill")
-                .font(.caption2.weight(.semibold)).foregroundStyle(mood.tint)
-        }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 63)
-        .background {
-            RadialGradient(colors: [mood.tint.opacity(active ? 0.48 : 0.23), .clear],
-                           center: .leading, startRadius: 0, endRadius: 120)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .glassCard(mood.tint, radius: 16)
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(mood.tint.opacity(active ? 0.65 : 0))
-        }
-        .animation(reduceMotion ? nil : MusicStyle.spring, value: active)
     }
 
     private var customStation: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("想听点什么？").font(.title3.bold())
+            Text("关键词电台").font(.title3.bold())
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("输入曲风、歌手或场景", text: $keyword)
@@ -333,7 +185,7 @@ struct RadioView: View {
                 Button(action: startKeyword) {
                     Image(systemName: "arrow.right.circle.fill")
                         .font(.title).frame(width: 44, height: 44)
-                        .foregroundStyle(term.isEmpty ? Color.white.opacity(0.25) : .polarMint)
+                        .foregroundStyle(term.isEmpty ? Color.white.opacity(0.25) : .paper)
                 }
                 .disabled(term.isEmpty)
                 .accessibilityLabel("按关键词探索新歌")
@@ -342,7 +194,7 @@ struct RadioView: View {
             .padding(.leading, 14)
             .padding(.trailing, 5)
             .padding(.vertical, 5)
-            .glassCard(mode.tint, radius: 16)
+            .charcoalCard()
         }
     }
 
@@ -352,9 +204,7 @@ struct RadioView: View {
             store.message = "关键词太长，请缩短后再试。"
             return
         }
-        editingKeyword = false
-        store.startRadio(.discovery, mood: term)
-        store.path.removeAll()
+        play(.discovery, mood: term)
     }
 }
 
@@ -388,30 +238,23 @@ private struct RadioTasteEditor: View {
                     Text("私人电台选曲比例").font(.headline)
                     HStack {
                         Label("熟悉 \(100 - fresh)%", systemImage: "heart.fill")
-                            .foregroundStyle(Color.berry)
+                            .foregroundStyle(Color.paper)
                         Spacer()
-                        Label("新鲜 \(fresh)%", systemImage: "sparkles")
-                            .foregroundStyle(Color.polarMint)
+                        Label("新鲜 \(fresh)%", systemImage: "music.note")
+                            .foregroundStyle(Color.paper)
                     }
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     Slider(value: Binding(get: { draft.ratio }, set: { draft.freshness = $0 }),
                            in: 0...1, step: 0.1)
-                        .tint(.berry)
+                        .tint(.paper)
                         .accessibilityLabel("未听过的歌曲比例")
                         .accessibilityValue("\(fresh)%")
-                    HStack(spacing: 5) {
-                        ForEach(0..<10, id: \.self) { index in
-                            Capsule().fill(index < (100 - fresh) / 10 ? Color.berry : .polarMint)
-                                .frame(height: 7)
-                        }
-                    }
-                    .accessibilityHidden(true)
                     Text("熟悉的歌包括你喜欢或听过的歌曲。新鲜的歌是你还没在这里听过的。候选不足时会用另一类补齐。")
                         .font(.footnote).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(16)
-                .glassCard(.berry)
+                .charcoalCard()
                 .sensoryFeedback(.selection, trigger: fresh)
                 Button("恢复默认口味") {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
@@ -425,18 +268,21 @@ private struct RadioTasteEditor: View {
             }
             .padding(20)
         }
-        .background(Color.midnight.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle("我的口味")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }
+            }
+            ToolbarItem(placement: .bottomBar) {
                 Button("保存") {
                     save(draft)
                     dismiss()
                 }
             }
         }
-        .tint(.polarMint)
+        .tint(.paper)
     }
 
     private func styleButton(_ genre: String) -> some View {
@@ -451,15 +297,11 @@ private struct RadioTasteEditor: View {
                 if selected { Image(systemName: "checkmark").font(.caption.bold()) }
                 Text(genre).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.78)
             }
-            .foregroundStyle(selected ? Color.midnight : .white)
+            .foregroundStyle(selected ? Color.black : .white)
             .frame(maxWidth: .infinity, minHeight: 46)
             .background {
-                let tint: Color = selected ? .polarMint : .auroraLilac
-                Capsule().fill(LinearGradient(colors: [tint.opacity(selected ? 1 : 0.21),
-                                                       tint.opacity(selected ? 0.8 : 0.05)],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing))
+                Capsule().fill(selected ? Color.paper : Color.charcoal)
             }
-            .overlay { Capsule().strokeBorder(MusicStyle.rim) }
             .scaleEffect(!reduceMotion && selected ? 1.025 : 1)
             .contentShape(Capsule())
         }
@@ -474,76 +316,124 @@ private struct RadioPicks: View {
 
     var body: some View {
         let library = store.library
-        let ranked = RecommendationEngine.rank(library.collection, stats: library.stats,
-                                               excluding: library.current?.id,
+        let collection = library.collection
+        let ranked = RecommendationEngine.rank(collection, stats: library.stats,
+                                               excluding: collection.count > 1 ? library.current?.id : nil,
                                                taste: store.settings.radioTaste ?? RadioTaste())
             .filter { !store.connection.offline || $0.track.online == nil ||
                 downloads.trackIDs.contains($0.id) || store.cachedIDs.contains($0.id) }
         let picks = Array(ranked.prefix(6))
-        if !picks.isEmpty {
-            VStack(alignment: .leading, spacing: 13) {
-                Text("从曲库为你选").font(.title3.bold())
-                ForEach(picks) { item in
-                    Button {
-                        store.play(item.track, in: picks.map(\.track))
-                        store.path.removeAll()
-                    } label: {
-                        HStack(spacing: 12) {
-                            ArtworkView(track: item.track, thumbnail: true)
-                                .frame(width: 50, height: 50)
-                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.track.title).font(.body.weight(.medium))
-                                Text(item.track.artist).font(.caption).foregroundStyle(.secondary)
-                            }
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(item.reason).font(.caption2)
-                                .foregroundStyle(Color.auroraLilac)
-                                .lineLimit(2).multilineTextAlignment(.trailing)
-                                .frame(maxWidth: 84, alignment: .trailing)
-                            Image(systemName: "play.fill").font(.caption)
-                                .foregroundStyle(.white.opacity(0.45))
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlayerPressStyle(haptic: true))
+        VStack(alignment: .leading, spacing: 0) {
+            Text("为你推荐").font(.title3.bold()).padding(.bottom, 9)
+            ForEach(picks) { item in
+                song(item.track, reason: item.reason) {
+                    store.play(item.track, in: picks.map(\.track))
+                    store.path.removeAll()
+                }
+            }
+            if picks.isEmpty {
+                Button("搜索音乐") { store.path.append(.search("")) }
+                    .frame(minHeight: 44)
+            }
+            if let current = library.current, !picks.contains(where: { $0.id == current.id }) {
+                let source = [store.radioMode?.title, store.radioMood].compactMap { $0 }.joined(separator: " · ")
+                Text(source.isEmpty ? "当前播放" : source)
+                    .font(.subheadline).foregroundStyle(Color.muted).padding(.top, 18)
+                song(current, reason: library.radioReason(for: current,
+                    taste: store.settings.radioTaste ?? RadioTaste(), mode: store.radioMode)) {
+                    store.path.removeAll()
                 }
             }
         }
     }
+
+    private func song(_ track: Track, reason: String?, play: @escaping () -> Void) -> some View {
+        let liked = store.library.isFavorite(track)
+        let muted = store.library.isDisliked(track)
+        return HStack(spacing: 8) {
+            Button(action: play) {
+                HStack(spacing: 12) {
+                    ArtworkView(track: track, thumbnail: true)
+                        .id(store.artworkRevision)
+                        .frame(width: 48, height: 48)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(track.title).font(.body.weight(.medium)).foregroundStyle(.white)
+                        Text(track.artist.isEmpty ? "未知歌手" : track.artist)
+                            .font(.subheadline).foregroundStyle(Color.muted)
+                    }
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.98))
+            Menu {
+                if !muted, let reason { Text(reason) }
+                Button(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "heart.fill" : "heart") {
+                    store.toggleFavorite(track)
+                }
+                Button(muted ? "恢复推荐" : "少推荐这首", systemImage: "hand.thumbsdown") {
+                    store.toggleDislike(track)
+                }
+                Button("歌曲资料", systemImage: "info.circle") { store.path.append(.songInfo(track.id)) }
+            } label: {
+                Image(systemName: "ellipsis").foregroundStyle(Color.muted)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("《\(track.title)》的操作")
+        }
+        .padding(.vertical, 8)
+        .rowDivider(inset: 60)
+    }
 }
 
 private struct RadioDisc: View {
-    let track: Track?
-    let tint: Color
-
     var body: some View {
-        ZStack {
-            Circle().fill(
-                AngularGradient(colors: [.black, .midnight, .indigo.opacity(0.6), .black,
-                                         .midnight, tint.opacity(0.38), .black],
-                                center: .center)
-            )
-            ForEach(0..<9, id: \.self) { ring in
+        GeometryReader { geo in
+            let side = geo.size.width
+            let vinyl = Color(white: 0.035)
+            let sheen = Color(white: 0.24)
+            ZStack {
                 Circle()
-                    .stroke(.white.opacity(ring.isMultiple(of: 3) ? 0.17 : 0.075), lineWidth: 0.7)
-                    .padding(CGFloat(4 + ring * 4))
-            }
-            Group {
-                if let track {
-                    ArtworkView(track: track, thumbnail: true)
-                } else {
-                    LinearGradient(colors: [tint, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        .overlay { Image(systemName: "music.note").font(.title2.bold()) }
+                    .fill(AngularGradient(colors: [vinyl, vinyl, sheen, vinyl, .black, vinyl, sheen,
+                                                    vinyl, .black, vinyl], center: .center))
+                    .rotationEffect(.degrees(-4))
+                Canvas { context, size in
+                    let bounds = CGRect(origin: .zero, size: size)
+                    for i in 1...28 {
+                        let inset = CGFloat(i) * size.width / 96
+                        let groove = Path(ellipseIn: bounds.insetBy(dx: inset, dy: inset))
+                        context.stroke(groove, with: .color(.black.opacity(i % 7 == 0 ? 0.65 : 0.32)),
+                                       lineWidth: i % 7 == 0 ? 1 : 0.5)
+                    }
                 }
+                Circle().fill(.black).padding(side * 0.30)
+                Circle().fill(Color(white: 0.15)).padding(side * 0.334)
+                Circle().fill(Color.muted).frame(width: 3, height: 3)
+                arm(side: side)
             }
-            .clipShape(Circle())
-            .padding(46)
-            Circle().fill(Color.midnight).frame(width: 12, height: 12)
+            .background(Circle().fill(Color.white.opacity(0.025)).scaleEffect(1.26))
+            .shadow(color: .black.opacity(0.65), radius: 7, y: 5)
         }
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 9)
         .accessibilityHidden(true)
+    }
+
+    private func arm(side: CGFloat) -> some View {
+        ZStack {
+            Path { path in
+                path.move(to: CGPoint(x: side, y: 3))
+                path.addLine(to: CGPoint(x: side * 0.93, y: side * 0.55))
+                path.addLine(to: CGPoint(x: side * 0.77, y: side * 0.74))
+            }
+            .stroke(LinearGradient(colors: [.gray, .charcoal, .gray],
+                                   startPoint: .top, endPoint: .bottom), lineWidth: 3)
+            Circle().fill(Color(white: 0.22)).frame(width: 13, height: 13).position(x: side, y: 5)
+            RoundedRectangle(cornerRadius: 1).fill(Color(white: 0.25))
+                .frame(width: 7, height: 15).rotationEffect(.degrees(41))
+                .position(x: side * 0.77, y: side * 0.74)
+        }
+        .shadow(color: .black, radius: 2, x: 2, y: 2)
     }
 }
 
@@ -552,42 +442,136 @@ private enum RadioMood: String, CaseIterable {
     case disco = "复古迪斯科"
     case run = "夜跑"
     case jazz = "律动爵士"
+    case discover = "探索新歌"
+    case favorites = "喜欢的歌"
 
-    var symbol: String {
+    var mode: RadioMode {
         switch self {
-        case .dance: return "waveform"
-        case .disco: return "opticaldisc"
-        case .run: return "figure.run"
-        case .jazz: return "music.quarternote.3"
+        case .discover: return .discovery
+        case .favorites: return .favorites
+        default: return .dj
         }
     }
 
-    var tint: Color {
+    var light: Color {
         switch self {
-        case .dance: return .auroraLilac
-        case .disco: return .berry
-        case .run: return .polarMint
-        case .jazz: return .orange
+        case .dance: return Color(red: 0.62, green: 0.38, blue: 0.76)
+        case .disco: return Color(red: 0.93, green: 0.46, blue: 0.26)
+        case .run: return Color(red: 0.44, green: 0.67, blue: 0.69)
+        case .jazz: return Color(red: 0.78, green: 0.56, blue: 0.33)
+        case .discover: return Color(red: 0.39, green: 0.57, blue: 0.86)
+        case .favorites: return Color(red: 0.76, green: 0.32, blue: 0.37)
         }
     }
 }
 
-private extension RadioMode {
-    var symbol: String {
-        switch self {
-        case .personal: return "dot.radiowaves.left.and.right"
-        case .discovery: return "sparkles"
-        case .favorites: return "heart.fill"
-        case .dj: return "hifispeaker.2.fill"
+/// Draw the station sleeves in a fixed coordinate space so they stay crisp at any display scale.
+private struct MoodCover: View {
+    let mood: RadioMood
+    @ScaledMetric(relativeTo: .subheadline) private var side: CGFloat = 96
+
+    init(mood: RadioMood) { self.mood = mood }
+
+    var body: some View {
+        Canvas { context, size in
+            context.scaleBy(x: size.width / 100, y: size.height / 100)
+            let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+            context.fill(Path(bounds), with: .radialGradient(
+                Gradient(colors: [mood.light, mood.light.opacity(0.34), .black]),
+                center: CGPoint(x: 68, y: 32), startRadius: 4, endRadius: 83))
+            switch mood {
+            case .dance: mood.stage(in: &context)
+            case .disco, .favorites: mood.record(in: &context)
+            case .run, .discover: mood.skyline(in: &context)
+            case .jazz: mood.keyboard(in: &context)
+            }
+        }
+        .frame(width: side, height: side)
+        .background(.black)
+        .overlay(LinearGradient(colors: [.clear, .clear, .black.opacity(0.94)],
+                                startPoint: .top, endPoint: .bottom))
+        .overlay(alignment: .bottomLeading) {
+            Text(mood.rawValue).font(MusicStyle.label).lineLimit(1).minimumScaleFactor(0.75)
+                .foregroundStyle(.white).padding(9)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+private extension RadioMood {
+    func stage(in context: inout GraphicsContext) {
+        for x in stride(from: -50, to: 155, by: 15) {
+            var beam = Path()
+            beam.move(to: CGPoint(x: 47, y: 65))
+            beam.addLine(to: CGPoint(x: CGFloat(x), y: 0))
+            beam.addLine(to: CGPoint(x: CGFloat(x + 5), y: 0))
+            beam.closeSubpath()
+            context.fill(beam, with: .color(.white.opacity(0.21)))
+        }
+        for i in 0..<23 {
+            let y = CGFloat(51 + (i * 13) % 19)
+            context.fill(Path(ellipseIn: CGRect(x: CGFloat(i * 5 - 5), y: y,
+                                                width: 11, height: 38)), with: .color(.black.opacity(0.8)))
         }
     }
 
-    var tint: Color {
-        switch self {
-        case .personal: return .polarMint
-        case .discovery: return .auroraLilac
-        case .favorites: return .berry
-        case .dj: return .orange
+    func record(in context: inout GraphicsContext) {
+        let disc = CGRect(x: 26, y: 9, width: 66, height: 66)
+        context.clip(to: Path(ellipseIn: disc))
+        context.fill(Path(disc), with: .color(.black.opacity(0.46)))
+        if self == .disco {
+            for i in 0..<169 {
+                let tile = CGRect(x: CGFloat(26 + (i % 13) * 5), y: CGFloat(10 + (i / 13) * 5),
+                                  width: 4, height: 4)
+                let reflection = Double((i * 53) % 37) / 66
+                context.fill(Path(tile), with: .color(.white.opacity(reflection)))
+            }
+        } else {
+            for i in 1...13 {
+                let inset = CGFloat(i) * 1.6
+                context.stroke(Path(ellipseIn: disc.insetBy(dx: inset, dy: inset)),
+                               with: .color(.black.opacity(0.5)), lineWidth: 0.8)
+            }
+            context.fill(Path(ellipseIn: disc.insetBy(dx: 21, dy: 21)), with: .color(light))
+        }
+    }
+
+    func skyline(in context: inout GraphicsContext) {
+        context.fill(Path(ellipseIn: CGRect(x: 55, y: 19, width: 20, height: 20)),
+                     with: .color(.white.opacity(0.62)))
+        if self == .run {
+            for i in 0..<16 {
+                let y = 24 + (i * 23) % 36
+                let tower = CGRect(x: CGFloat(i * 7), y: CGFloat(y), width: 8, height: 80)
+                context.fill(Path(tower), with: .color(.black.opacity(0.76)))
+                for floor in 0..<10 where (floor + i) % 3 != 0 {
+                    let window = CGRect(x: tower.minX + 2, y: tower.minY + CGFloat(4 * floor + 2),
+                                        width: 1.5, height: 1)
+                    context.fill(Path(window), with: .color(.white.opacity(0.33)))
+                }
+            }
+        } else {
+            for i in 0...2 {
+                var ridge = Path()
+                ridge.move(to: CGPoint(x: -20, y: 100))
+                ridge.addLine(to: CGPoint(x: CGFloat(i * 46), y: CGFloat(25 + i * 8)))
+                ridge.addLine(to: CGPoint(x: 125, y: 96))
+                ridge.closeSubpath()
+                context.fill(ridge, with: .color(.black.opacity(0.45)))
+            }
+        }
+    }
+
+    func keyboard(in context: inout GraphicsContext) {
+        context.translateBy(x: -20, y: 53)
+        context.rotate(by: .degrees(-29))
+        for i in 0...15 {
+            context.fill(Path(CGRect(x: CGFloat(i * 10), y: 0, width: 9, height: 46)),
+                         with: .color(.white.opacity(0.55)))
+        }
+        for i in 0...15 where i % 7 != 2 && i % 7 != 6 {
+            context.fill(Path(CGRect(x: CGFloat(i * 10 + 6), y: 0, width: 6, height: 28)),
+                         with: .color(.black))
         }
     }
 }

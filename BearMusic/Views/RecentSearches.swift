@@ -11,7 +11,7 @@ struct RecentSearches: View {
         let terms = store.searchHistory.terms
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("最近搜索", systemImage: "clock.arrow.circlepath")
+                Text("最近搜索")
                     .font(.headline).foregroundStyle(.white)
                 Spacer()
                 if !terms.isEmpty {
@@ -43,12 +43,12 @@ struct RecentSearches: View {
                             } label: {
                                 Image(systemName: "xmark").font(.caption2.bold())
                                     .foregroundStyle(.white.opacity(0.55))
-                                    .frame(width: 36, height: 44).contentShape(Rectangle())
+                                    .frame(width: 42, height: 44).contentShape(Rectangle())
                             }
                             .accessibilityLabel("删除搜索记录 \(term)")
                         }
                         .buttonStyle(PlayerPressStyle())
-                        .glassPill(.auroraLilac)
+                        .background(Color.charcoal, in: Capsule())
                         .transition(.opacity)
                     }
                 }

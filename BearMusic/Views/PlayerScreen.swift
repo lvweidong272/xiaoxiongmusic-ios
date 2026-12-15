@@ -39,7 +39,7 @@ struct PlayerScreen: View {
         GeometryReader { geo in
             let height = geo.size.height
             let width = geo.size.width
-            let inset: CGFloat = width < 370 ? 16 : 21
+            let inset: CGFloat = width < 370 ? 16 : 24
             let compact = height < 730 || showingLyrics
             let showCaption = !showingLyrics || failure != nil
             let wide = width > height && width >= 540
@@ -59,13 +59,13 @@ struct PlayerScreen: View {
                             }
                         }.frame(maxHeight: .infinity)
                     } else {
-                        let side = max(1, min(width - inset * 2, max(100, height - (compact ? 352 : 422))))
+                        let side = max(1, min(width * 0.80, max(100, height - (compact ? 366 : 438))))
                         Spacer(minLength: 4)
                         stage(track, side: side)
                             .frame(maxWidth: .infinity)
                             .frame(height: showingLyrics ? max(110, height - (showCaption ? 346 : 300)) : side)
                         Spacer(minLength: 6)
-                        if showCaption { caption(track).frame(height: compact ? 46 : 60, alignment: .leading) }
+                        if showCaption { caption(track).frame(height: compact ? 46 : 60, alignment: .center) }
                         playbackTools(track, compact: compact)
                         dock(compact: compact).frame(height: compact ? 60 : 72)
                     }
@@ -177,7 +177,7 @@ struct PlayerScreen: View {
                     if !Task.isCancelled { artwork = value }
                 }
         } else {
-            Color.midnight
+            Color.black
         }
     }
 
@@ -190,8 +190,7 @@ struct PlayerScreen: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
                     .padding(.horizontal, 17).padding(.vertical, 11)
-                    .background(Color.midnight.opacity(0.65), in: RoundedRectangle(cornerRadius: 19))
-                    .glassCard(.polarMint, radius: 19)
+                    .charcoalCard(radius: 18)
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 5)
                     .id(text)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -220,22 +219,20 @@ struct PlayerScreen: View {
         HStack(spacing: 8) {
             Button { store.path.append(.radio) } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.title3.weight(.medium)).foregroundStyle(Color.polarMint)
                     Text(store.radioMode?.title ?? "私人电台")
-                        .font(.system(size: 20, weight: .bold, design: .rounded)).lineLimit(1)
+                        .font(.system(size: 20, weight: .semibold)).lineLimit(1)
                         .minimumScaleFactor(0.8)
-                    Image(systemName: "chevron.down").font(.caption.bold()).opacity(0.68)
+                    Image(systemName: "arrowtriangle.down.fill").font(.system(size: 8))
                 }.frame(minHeight: 44)
             }
             .accessibilityLabel("发现与私人电台")
             Spacer(minLength: 0)
             Button { search() } label: {
-                Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color.midnight)
-                    .frame(width: 37, height: 37)
-                    .background(Color.polarMint, in: Circle())
-                    .frame(width: 44, height: 44)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 21, weight: .regular))
+                    .foregroundStyle(Color.paper)
+                    .frame(width: 44, height: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
             }.accessibilityLabel("搜索歌曲")
         }
     }
@@ -252,7 +249,7 @@ struct PlayerScreen: View {
                             palette: palette ?? .fallback(for: track.id), playing: active && player.isPlaying,
                             side: side, direction: previousSelection == track.id ? .previous : .next,
                             showLyrics: toggleLyrics, changeSong: changeSong)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
             }
         }
     }
@@ -263,32 +260,32 @@ struct PlayerScreen: View {
                 Text(failure).font(.footnote).foregroundStyle(.white.opacity(0.86))
                     .lineLimit(2).minimumScaleFactor(0.85)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重试") { store.retryPlayback() }.foregroundStyle(Color.polarMint)
-                Button("换版本") { search(track.title) }.foregroundStyle(Color.polarMint)
+                Button("重试") { store.retryPlayback() }.foregroundStyle(Color.paper)
+                Button("换版本") { search(track.title) }.foregroundStyle(Color.paper)
             }.font(.subheadline.weight(.semibold))
         } else {
             Button { toggleLyrics() } label: {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(spacing: 5) {
                     if store.tuning {
-                        Label("正在挑选下一组歌…", systemImage: "sparkles").font(.headline)
+                        Text("正在挑选下一组歌…").font(.headline)
                     } else if store.lyrics.lines.isEmpty {
                         Text(store.resolving ? "正在寻找可播放的版本…" : "轻点查看歌词 · 上下滑动封面切歌")
                             .font(.subheadline).foregroundStyle(.white.opacity(0.76))
                     } else {
                         let index = store.lyrics.index(at: preview ?? elapsed) ?? 0
                         Text(store.lyrics.lines[index].text)
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(size: 20, weight: .semibold))
                             .lineLimit(1).minimumScaleFactor(0.75)
-                            .foregroundStyle(Color.polarMint)
+                            .foregroundStyle(.white)
                             .contentTransition(.interpolate)
                         if store.lyrics.lines.indices.contains(index + 1) {
                             Text(store.lyrics.lines[index + 1].text)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.58)).lineLimit(1)
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(Color.muted).lineLimit(1).minimumScaleFactor(0.75)
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
             }
         }
@@ -301,7 +298,7 @@ struct PlayerScreen: View {
                     store.path.append(.songInfo(track.id))
                 } label: {
                     Text(track.title)
-                        .font(.system(size: compact ? 23 : 27, weight: .bold))
+                        .font(.system(size: compact ? 21 : 24, weight: .bold))
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .contentTransition(.opacity)
                 }
@@ -312,9 +309,9 @@ struct PlayerScreen: View {
                         Image(systemName: "chevron.right").font(.caption2.weight(.bold))
                         if track.online != nil && store.downloadedLabel == nil && !store.playbackLabel.isEmpty {
                             Text(store.switchingQuality ? "正在切换音质…" : store.playbackLabel).font(.caption).lineLimit(1)
-                                .foregroundStyle(Color.polarMint).minimumScaleFactor(0.8)
+                                .foregroundStyle(Color.paper).minimumScaleFactor(0.8)
                         }
-                    }.font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.78))
+                    }.font(.subheadline.weight(.medium)).foregroundStyle(Color.muted)
                 }
             }
             Spacer(minLength: 0)
@@ -325,19 +322,17 @@ struct PlayerScreen: View {
                 )) {
                     ForEach(SoundQuality.allCases) { quality in Text(quality.name).tag(quality) }
                 }
+                if store.cached { Text("已缓存") }
                 if !store.playbackLabel.isEmpty { Text("当前 · \(store.playbackLabel)") }
                 Button("音源与缓存设置") { store.path.append(.sources) }
             } label: {
-                HStack(spacing: 5) {
-                    if store.cached { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.polarMint) }
-                    Text(track.online == nil ? "本地" : (store.downloadedLabel ?? store.settings.quality.name))
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
-                }
-                .font(.footnote.weight(.semibold))
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .glassPill()
-                .frame(minHeight: 44)
+                Text(track.online == nil ? "本地" : (store.downloadedLabel ?? store.settings.quality.name))
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(.white.opacity(0.76))
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(Color.white.opacity(0.085), in: Capsule())
+                    .frame(minHeight: 44)
             }
             .buttonStyle(PlayerPressStyle(haptic: true))
             .layoutPriority(1)
@@ -354,12 +349,10 @@ struct PlayerScreen: View {
                 showNote(store.library.isFavorite(track) ? "已加入我喜欢" : "已取消喜欢")
             } label: {
                 Image(systemName: liked ? "heart.fill" : "heart")
-                    .foregroundStyle(liked ? Color.berry : .white)
-                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(liked ? Color.coral : Color.paper)
+                    .font(.system(size: 21))
                     .frame(width: 44, height: 44)
                     .symbolEffect(.bounce, value: reduceMotion ? 0 : favoritePulse)
-                    .shadow(color: Color.berry.opacity(liked ? 0.36 : 0), radius: 7)
-                    .background { FavoriteRing(trigger: favoritePulse, liked: liked) }
             }.accessibilityLabel(liked ? "取消喜欢" : "喜欢")
             Spacer(minLength: 0)
             DownloadButton(track: track)
@@ -374,17 +367,19 @@ struct PlayerScreen: View {
             }.accessibilityLabel(store.library.queue.mode.label)
             Spacer(minLength: 0)
             Button { store.path.append(.queue) } label: {
-                Image(systemName: "list.bullet").frame(width: 44, height: 44)
+                Image(systemName: "music.note.list").frame(width: 44, height: 44)
             }.accessibilityLabel("播放队列")
             Spacer(minLength: 0)
             more(track)
-        }.font(.system(size: 20, weight: .medium))
+        }
+        .font(.system(size: 20))
+        .foregroundStyle(Color.paper)
     }
 
     private func more(_ track: Track) -> some View {
         let disliked = store.library.isDisliked(track)
         return Menu {
-            Button("歌词与封面 · 在线补全", systemImage: "wand.and.stars") {
+            Button("歌词与封面 · 在线补全", systemImage: "text.magnifyingglass") {
                 store.path.append(.songInfo(track.id))
             }
             Button("搜索其他版本", systemImage: "magnifyingglass") { search(track.title) }
@@ -425,10 +420,9 @@ struct PlayerScreen: View {
     private func dock(compact: Bool) -> some View {
         HStack(spacing: 0) {
             Button { store.path.append(.radio) } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "sparkles").font(.title3).foregroundStyle(Color.polarMint)
-                    Text("发现").font(.caption.weight(.medium))
-                }.frame(minWidth: 46, minHeight: 48)
+                Text("发现").font(.subheadline.weight(.medium)).foregroundStyle(Color.muted)
+                    .frame(minWidth: 46, minHeight: 48, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             Spacer()
             Button { changeSong(.previous) } label: {
@@ -442,17 +436,16 @@ struct PlayerScreen: View {
                 ZStack {
                     Circle().fill(Color.white)
                     if busy {
-                        ProgressView().tint(.midnight).scaleEffect(1.25)
-                        Image(systemName: "stop.fill").font(.system(size: 8)).foregroundStyle(Color.midnight)
+                        ProgressView().tint(.black).scaleEffect(1.25)
+                        Image(systemName: "stop.fill").font(.system(size: 8)).foregroundStyle(Color.black)
                     } else {
                         Image(systemName: track == nil ? "magnifyingglass" : player.wantsPlayback ? "pause.fill" : "play.fill")
                             .font(.system(size: compact ? 24 : 28, weight: .bold))
                             .offset(x: player.wantsPlayback || track == nil ? 0 : 2)
-                            .foregroundStyle(Color.midnight)
+                            .foregroundStyle(Color.black)
                             .contentTransition(.opacity)
                     }
                 }.frame(width: compact ? 55 : 64, height: compact ? 55 : 64)
-                    .shadow(color: Color.polarMint.opacity(player.isPlaying ? 0.34 : 0.1), radius: 14)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.19), value: player.wantsPlayback)
             }.accessibilityLabel(busy ? "停止载入" : track == nil ? "搜索音乐" : player.wantsPlayback ? "暂停" : "播放")
             Spacer()
@@ -461,29 +454,28 @@ struct PlayerScreen: View {
             }.disabled(track == nil).accessibilityLabel("下一首")
             Spacer()
             Button { store.path.append(.library) } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "person.crop.circle").font(.title3)
-                    Text("我的").font(.caption.weight(.medium))
-                }.frame(minWidth: 46, minHeight: 48)
+                Text("我的").font(.subheadline.weight(.medium)).foregroundStyle(Color.muted)
+                    .frame(minWidth: 46, minHeight: 48, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
-        }.font(.system(size: 22, weight: .semibold))
+        }.font(.system(size: 22, weight: .semibold)).foregroundStyle(Color.paper)
     }
 
     private var emptyLibrary: some View {
         VStack(spacing: 20) {
             Spacer()
-            Image(systemName: "pawprint.fill").font(.system(size: 64)).foregroundStyle(Color.polarMint)
+            Image(systemName: "music.note").font(.system(size: 64)).foregroundStyle(Color.paper)
             Text("今天想听什么？").font(.title.bold())
             Button { search() } label: {
                 Label("搜索音乐", systemImage: "magnifyingglass").font(.headline)
-                    .foregroundStyle(Color.midnight).padding().background(Color.polarMint, in: Capsule())
+                    .foregroundStyle(Color.black).padding().background(Color.paper, in: Capsule())
             }
             Button {
                 store.path.append(.radio)
             } label: {
-                Label("发现音乐与私人电台", systemImage: "sparkles")
+                Label("发现音乐与私人电台", systemImage: "dot.radiowaves.left.and.right")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Color.auroraLilac)
+                    .foregroundStyle(Color.paper)
                     .frame(minHeight: 44)
             }
             Spacer()
@@ -527,24 +519,6 @@ struct PlayerScreen: View {
         }
         player.seek(to: time)
         store.savePosition()
-    }
-}
-
-private struct FavoriteRing: View {
-    let trigger: Int
-    let liked: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Circle()
-            .strokeBorder(Color.berry, lineWidth: 1.5)
-            .phaseAnimator([0.0, 0.01, 1.0], trigger: trigger) { ring, phase in
-                ring.scaleEffect(0.55 + CGFloat(phase) * 0.55)
-                    .opacity(liked && !reduceMotion && phase > 0 ? 1 - phase : 0)
-            } animation: { phase in
-                phase == 1 && !reduceMotion ? .easeOut(duration: 0.42) : nil
-            }
-            .allowsHitTesting(false)
     }
 }
 

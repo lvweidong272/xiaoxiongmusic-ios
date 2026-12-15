@@ -22,8 +22,8 @@ struct ArtworkView: View {
 }
 
 extension ArtworkPalette {
-    var glow: Color { Color(hue: primary, saturation: 0.69, brightness: 0.96) }
-    var accent: Color { Color(hue: secondary, saturation: 0.60, brightness: 0.88) }
+    var wash: Color { Color(hue: primary, saturation: 0.50, brightness: 0.36) }
+    var accent: Color { Color(hue: secondary, saturation: 0.38, brightness: 0.32) }
 }
 
 struct CoverImage: View {
@@ -35,7 +35,7 @@ struct CoverImage: View {
             if let image {
                 Color.clear.overlay { Image(uiImage: image).resizable().scaledToFill() }
             } else {
-                LinearGradient(colors: [palette.glow, palette.accent, .midnight],
+                LinearGradient(colors: [palette.wash, palette.accent, .charcoal],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                     .overlay {
                         GeometryReader { geo in
@@ -115,15 +115,19 @@ struct PlayerAtmosphere: View {
         GeometryReader { geo in
             let span = max(geo.size.width, geo.size.height * 0.64)
             ZStack {
-                Color.midnight
-                RadialGradient(colors: [palette.glow.opacity(0.72), .clear],
-                               center: UnitPoint(x: expanded ? 0.44 : 0.16, y: 0.22),
-                               startRadius: 0, endRadius: span * (expanded ? 1.14 : 0.96))
-                RadialGradient(colors: [palette.accent.opacity(0.58), .clear],
-                               center: UnitPoint(x: 0.92, y: expanded ? 0.55 : 0.36),
-                               startRadius: 0, endRadius: span * 0.9)
-                LinearGradient(colors: [.black.opacity(0.32), .clear, .midnight.opacity(0.55),
-                                        .black.opacity(0.66)], startPoint: .top, endPoint: .bottom)
+                Color.black
+                RadialGradient(colors: [palette.wash, .clear],
+                               center: UnitPoint(x: expanded ? 0.38 : 0.22, y: 0.23),
+                               startRadius: 0, endRadius: span * (expanded ? 1.06 : 0.96))
+                RadialGradient(colors: [palette.accent.opacity(0.54), .clear],
+                               center: UnitPoint(x: 0.96, y: expanded ? 0.19 : 0.29),
+                               startRadius: 0, endRadius: span * 0.78)
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(0.42), location: 0),
+                    .init(color: .clear, location: 0.28),
+                    .init(color: .black.opacity(0.48), location: 0.53),
+                    .init(color: .black, location: 0.73)
+                ], startPoint: .top, endPoint: .bottom)
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: palette)
         }
@@ -144,8 +148,8 @@ struct PlayerAtmosphere: View {
 struct AudioRouteButton: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
-        picker.tintColor = .white.withAlphaComponent(0.75)
-        picker.activeTintColor = UIColor(Color.polarMint)
+        picker.tintColor = .white.withAlphaComponent(0.92)
+        picker.activeTintColor = .white
         picker.prioritizesVideoDevices = false
         picker.accessibilityLabel = "选择音频输出"
         return picker

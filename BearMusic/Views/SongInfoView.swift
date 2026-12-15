@@ -44,7 +44,7 @@ struct SongInfoView: View {
                 VStack(spacing: 0) {
                     Button { store.path.append(.lyrics(track.id)) } label: {
                         HStack(spacing: 14) {
-                            Image(systemName: "text.magnifyingglass").foregroundStyle(Color.polarMint)
+                            Image(systemName: "text.magnifyingglass").foregroundStyle(Color.paper)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("在线找歌词").font(.body.weight(.medium))
                                 Text(hasLyrics ? "已匹配 · 可更换版本或粘贴 LRC" : "搜索、预览或粘贴同步歌词")
@@ -54,18 +54,18 @@ struct SongInfoView: View {
                             Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
                         }.frame(minHeight: 70).contentShape(Rectangle())
                     }
-                    Divider()
+                    MusicStyle.divider
                     Button { store.repairSong(track) } label: {
                         HStack(spacing: 14) {
                             if repairing { ProgressView().controlSize(.small) }
-                            else { Image(systemName: "wand.and.stars").foregroundStyle(Color.polarMint) }
+                            else { Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Color.paper) }
                             Text(repairing ? "正在补齐资料…" : "补齐缺少的歌手、封面和歌词")
                                 .multilineTextAlignment(.leading)
                             Spacer()
                         }.frame(minHeight: 58).contentShape(Rectangle())
                     }.disabled(repairing)
                     if track.online != nil {
-                        Divider()
+                        MusicStyle.divider
                         HStack {
                             Text("保存到「我的 · 已下载」")
                             Spacer()
@@ -75,29 +75,25 @@ struct SongInfoView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 16)
-                .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 20))
+                .charcoalCard()
                 Text("编辑歌曲资料").font(.headline)
                 VStack(spacing: 0) {
                     entry("歌名", text: $title)
-                    Divider()
+                    MusicStyle.divider
                     entry("歌手", text: $artist)
-                    Divider()
+                    MusicStyle.divider
                     entry("专辑", text: $album)
-                    Divider()
+                    MusicStyle.divider
                     entry("曲风", text: $genre)
                 }
                 .padding(.horizontal, 16)
-                .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 20))
+                .charcoalCard()
                 Text("封面与选用的歌词立即生效。修改文字后点右上角保存。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .padding(20)
         }
-        .background {
-            RadialGradient(colors: [.auroraLilac.opacity(0.18), .clear], center: .topLeading,
-                           startRadius: 0, endRadius: 440)
-                .background(Color.midnight).ignoresSafeArea()
-        }
+        .background(Color.black.ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("歌曲资料")
         .navigationBarTitleDisplayMode(.inline)

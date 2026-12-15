@@ -17,14 +17,14 @@ struct DownloadButton: View {
         Group {
             if song.online == nil {
                 Button { store.path.append(.downloads) } label: {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .foregroundStyle(Color.polarMint)
+                    Image(systemName: "arrow.down.to.line")
+                        .foregroundStyle(Color.paper)
                         .frame(width: 44, height: 44)
                 }.accessibilityLabel("已保存在本机，查看离线音乐")
             } else if downloads.audio(for: song) != nil {
                 Button { store.path.append(.downloads) } label: {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .foregroundStyle(Color.polarMint)
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(Color.paper)
                         .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("已下载，查看离线音乐")
@@ -32,7 +32,7 @@ struct DownloadButton: View {
                 if let error = job.error {
                     Button { showingFailure = true } label: {
                         Image(systemName: "arrow.clockwise.circle")
-                            .foregroundStyle(Color.berry)
+                            .foregroundStyle(Color.paper)
                             .frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("下载失败，查看原因")
@@ -51,7 +51,7 @@ struct DownloadButton: View {
                             Circle().stroke(.white.opacity(0.2), lineWidth: 2)
                             if let fraction = job.fraction {
                                 Circle().trim(from: 0, to: fraction)
-                                    .stroke(Color.polarMint, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                    .stroke(Color.paper, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                                     .rotationEffect(.degrees(-90))
                                     .animation(reduceMotion ? nil : .linear(duration: 0.2), value: fraction)
                             } else {
@@ -68,14 +68,15 @@ struct DownloadButton: View {
                 }
             } else {
                 Button { choosingQuality = true } label: {
-                    Image(systemName: "arrow.down.circle")
+                    Image(systemName: "arrow.down.to.line")
                         .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("下载到本机")
             }
         }
         .buttonStyle(PlayerPressStyle(haptic: true))
-        .font(.system(size: 24, weight: .medium))
+        .font(.system(size: 21))
+        .foregroundStyle(Color.paper)
         .confirmationDialog("选择下载音质", isPresented: $choosingQuality, titleVisibility: .visible) {
             ForEach(SoundQuality.allCases.filter { $0 != .auto }) { quality in
                 Button(quality.name + (preferred == quality.rawValue ? " ✓" : "")) {
@@ -119,7 +120,7 @@ struct DownloadsView: View {
                 if !downloads.items.isEmpty {
                     Text("已下载").font(.headline).padding(.top, 10)
                     ForEach(downloads.items) { item in
-                        songRow(item)
+                        songRow(item).padding(.bottom, 10).rowDivider(inset: 63)
                     }
                 } else if downloads.jobs.isEmpty {
                     ContentUnavailableView {
@@ -127,33 +128,26 @@ struct DownloadsView: View {
                     } description: {
                         Text("在播放器中点下载按钮，将允许下载的歌曲保存到本机。")
                     }
-                    .glassCard(.auroraLilac)
                     .padding(.top, 8)
                 }
                 let local = store.library.collection.filter { $0.online == nil }
                 if !local.isEmpty {
                     Text("已在本机 · \(local.count)").font(.headline).padding(.top, 12)
                     ForEach(local) { track in
-                        localRow(track, songs: local)
+                        localRow(track, songs: local).padding(.bottom, 10).rowDivider(inset: 63)
                     }
                 }
             }
             .padding(.horizontal, MusicStyle.gutter)
             .padding(.vertical, 18)
         }
-        .background {
-            ZStack(alignment: .topLeading) {
-                Color.midnight
-                RadialGradient(colors: [.polarMint.opacity(0.12), .clear],
-                               center: .topLeading, startRadius: 0, endRadius: 420)
-            }.ignoresSafeArea()
-        }
-        .navigationTitle("我的下载")
+        .background(Color.black.ignoresSafeArea())
+        .navigationTitle("已下载")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
         .preferredColorScheme(.dark)
-        .tint(.polarMint)
+        .tint(.paper)
         .confirmationDialog("移除本机下载？", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), titleVisibility: .visible, presenting: deleting) { item in
@@ -175,10 +169,10 @@ struct DownloadsView: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("本机离线音乐", systemImage: "internaldrive.fill")
-                .font(.subheadline.weight(.medium)).foregroundStyle(Color.polarMint)
+                .font(.subheadline.weight(.medium)).foregroundStyle(Color.paper)
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Text(downloads.items.count, format: .number)
-                    .font(.system(size: 38, weight: .semibold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 34, weight: .bold).monospacedDigit())
                     .contentTransition(reduceMotion ? .identity : .numericText())
                     .animation(reduceMotion ? nil : MusicStyle.spring, value: downloads.items.count)
                 Text("首").foregroundStyle(.secondary)
@@ -190,12 +184,7 @@ struct DownloadsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(19)
-        .background {
-            RoundedRectangle(cornerRadius: 24)
-                .fill(LinearGradient(colors: [.polarMint.opacity(0.13), .auroraLilac.opacity(0.15)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(MusicStyle.rim) }
-        }
+        .charcoalCard()
     }
 
     private func taskRow(_ job: DownloadStore.Job) -> some View {
@@ -208,7 +197,7 @@ struct DownloadsView: View {
                     if job.error == nil {
                         Text("\(job.requested.name) · \(progressLabel(job))").font(MusicStyle.digits).foregroundStyle(.secondary)
                     } else {
-                        Text("下载未完成").font(.caption).foregroundStyle(Color.berry)
+                        Text("下载未完成").font(.caption).foregroundStyle(Color.paper)
                     }
                 }
                 Spacer(minLength: 0)
@@ -229,12 +218,12 @@ struct DownloadsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 ProgressView(value: job.fraction).progressViewStyle(.linear)
-                    .tint(.polarMint)
+                    .tint(.paper)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: job.fraction)
             }
         }
         .padding(14)
-        .glassCard(job.error == nil ? .polarMint : .berry, radius: 17)
+        .charcoalCard()
         .buttonStyle(PlayerPressStyle(haptic: true))
     }
 
@@ -257,7 +246,7 @@ struct DownloadsView: View {
                             ArtworkView(track: track, thumbnail: true)
                         } else {
                             Image(systemName: "music.note").frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .background(Color.auroraLilac.opacity(0.2))
+                                .background(Color.charcoal)
                         }
                     }
                     .frame(width: 51, height: 51).clipShape(RoundedRectangle(cornerRadius: 12))
@@ -265,7 +254,7 @@ struct DownloadsView: View {
                         Text(track?.title ?? item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(track?.artist ?? item.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Text(file == nil ? "文件已丢失" : fileInfo(item))
-                            .font(.caption2).foregroundStyle(file == nil ? Color.berry : Color.polarMint)
+                            .font(.caption2).foregroundStyle(file == nil ? Color.paper : Color.muted)
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())

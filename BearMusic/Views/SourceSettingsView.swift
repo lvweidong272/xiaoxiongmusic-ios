@@ -39,14 +39,7 @@ struct SourceSettingsView: View {
             .disabled(activity != nil)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background {
-            ZStack(alignment: .top) {
-                Color.midnight
-                LinearGradient(colors: [.auroraLilac.opacity(0.15), .clear],
-                               startPoint: .topLeading, endPoint: .bottom)
-                    .frame(height: 380)
-            }.ignoresSafeArea()
-        }
+        .background(Color.black.ignoresSafeArea())
         .safeAreaInset(edge: .top, spacing: 0) {
             if let activity {
                 HStack(spacing: 13) {
@@ -57,7 +50,7 @@ struct SourceSettingsView: View {
                 }
                 .padding(.horizontal, 20)
                 .frame(minHeight: 48)
-                .background(.regularMaterial)
+                .background(Color.raised)
             }
         }
         .navigationTitle("音源与播放")
@@ -111,7 +104,7 @@ struct SourceSettingsView: View {
             Text(action == .clear ? "仅清理临时缓存，已下载的歌曲、本地音乐和歌词会保留。" : "线路配置会保留。依赖该脚本的歌曲可能无法再次播放。")
         }
         .preferredColorScheme(.dark)
-        .tint(.polarMint)
+        .tint(.paper)
         .task {
             if !initialized {
                 endpoint = store.settings.audioEndpoint ?? ""
@@ -130,10 +123,9 @@ struct SourceSettingsView: View {
     private var overview: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 43))
-                    .foregroundStyle(Color.polarMint)
-                    .shadow(color: .polarMint.opacity(0.3), radius: 12)
+                Image(systemName: "waveform")
+                    .font(.system(size: 24))
+                    .foregroundStyle(Color.paper)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(store.settings.title).font(.headline).lineLimit(2)
@@ -163,19 +155,14 @@ struct SourceSettingsView: View {
                 } label: {
                     Label(store.settings.subscription == nil ? "检查更新" : "刷新订阅", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderless)
                 .font(.subheadline.weight(.medium))
             }
-            Divider()
+            MusicStyle.divider
             SourceScriptSummary(lx: store.lx) { confirm = .remove }
         }
         .padding(18)
-        .background {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LinearGradient(colors: [.polarMint.opacity(0.14), .auroraLilac.opacity(0.14)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(MusicStyle.rim) }
-        }
+        .charcoalCard()
     }
 
     private var importSection: some View {
@@ -191,10 +178,10 @@ struct SourceSettingsView: View {
                     .submitLabel(.go)
                     .onSubmit(download)
                     .padding(12)
-                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                    .charcoalCard(radius: 10)
                 Button("预览", action: download)
                     .buttonStyle(.borderedProminent)
-                    .foregroundStyle(Color.midnight)
+                    .foregroundStyle(Color.black)
                     .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             note("导入 JSON 后会保存订阅地址。请勿粘贴密码或登录凭据。脚本仅在确认信任后运行。")
@@ -221,7 +208,7 @@ struct SourceSettingsView: View {
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .padding(12)
-                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 10))
                 HStack {
                     Button("保存接口") {
                         let value = endpoint
@@ -234,7 +221,7 @@ struct SourceSettingsView: View {
                             store.configure(settings)
                             if store.message == nil { store.message = "已保存接口，播放歌曲时会检查服务响应。" }
                         }
-                    }.buttonStyle(.borderedProminent).foregroundStyle(Color.midnight)
+                    }.buttonStyle(.borderedProminent).foregroundStyle(Color.black)
                         .disabled(endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Spacer()
                     if store.settings.audioEndpoint != nil {
@@ -243,7 +230,7 @@ struct SourceSettingsView: View {
                             settings.audioEndpoint = nil
                             store.configure(settings)
                             endpoint = ""
-                        }.buttonStyle(.bordered)
+                        }.buttonStyle(.borderless)
                     }
                 }
                 note("只接受完整 HTTPS 接口地址。客户端不发送账号、登录票据或设备签名。需要专有客户端认证的服务无法直接使用。")
@@ -254,7 +241,7 @@ struct SourceSettingsView: View {
             Spacer()
             Text(store.settings.audioEndpoint == nil ? "可选" : "已设置")
                 .foregroundStyle(.secondary).font(.caption)
-        }.padding(16).glassCard(.polarMint)
+        }.padding(16).charcoalCard()
     }
 
     private var lineSection: some View {
@@ -272,7 +259,7 @@ struct SourceSettingsView: View {
             }
             card {
                 ForEach(availableLines) { line in
-                    if line.id != availableLines.first?.id { Divider() }
+                    if line.id != availableLines.first?.id { MusicStyle.divider }
                     SourceLineRow(line: line, lx: store.lx, hasEndpoint: store.settings.endpointSources.contains(line.id),
                                   status: store.lineStatus[line.id],
                                   enabled: lineBinding(line))
@@ -305,11 +292,13 @@ struct SourceSettingsView: View {
                      ? "自动模式优先高品质，网络受限时改用标准音质。"
                      : "按所选音质优先播放，提供方没有该音质时尝试较低音质。")
                 note("音质选项用于支持分级的音源。固定直链显示「源端音质」，无法强制提高码率。")
-                Divider()
+                MusicStyle.divider
                 Toggle("智能预加载", isOn: binding(\.preload))
+                    .tint(.sodaMint)
                 note("先保证当前歌曲播放，再准备下一首。低数据模式或离线时只预加载本地和已缓存歌曲。")
-                Divider()
+                MusicStyle.divider
                 Toggle("自动补全歌曲信息", isOn: binding(\.repair))
+                    .tint(.sodaMint)
                 note("允许使用歌名、歌手等信息向在线服务查询缺失的歌曲资料。")
             }
         }
@@ -333,7 +322,7 @@ struct SourceSettingsView: View {
                 if let usage {
                     if store.settings.cacheMB > 0 {
                         ProgressView(value: min(usage / Double(store.settings.cacheMB), 1))
-                            .tint(.auroraLilac)
+                            .tint(.muted)
                     }
                     HStack {
                         Text("已使用 \(usage, specifier: "%.1f") MB")
@@ -401,7 +390,7 @@ struct SourceSettingsView: View {
         Label {
             Text(text).font(.headline)
         } icon: {
-            Image(systemName: icon).foregroundStyle(Color.auroraLilac)
+            Image(systemName: icon).foregroundStyle(Color.muted)
         }
     }
 
@@ -413,7 +402,7 @@ struct SourceSettingsView: View {
         VStack(alignment: .leading, spacing: 13, content: content)
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassCard(.auroraLilac)
+            .charcoalCard()
     }
 
     private func download() {
@@ -486,7 +475,7 @@ private struct SourceScriptSummary: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "curlybraces").foregroundStyle(Color.auroraLilac).accessibilityHidden(true)
+            Image(systemName: "curlybraces").foregroundStyle(Color.muted).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(lx.name ?? "未安装 LX 脚本").font(.subheadline.weight(.semibold)).lineLimit(2)
                 Text(lx.name == nil ? "可导入自行信任的 JS 音源" : "脚本支持 \(lx.sources.count) 个平台")
@@ -526,22 +515,23 @@ private struct SourceLineRow: View {
                 Text(line.name).font(.body.weight(.medium)).lineLimit(2)
                     .foregroundStyle(enabled ? Color.white : .white.opacity(0.66))
                 if hasEndpoint {
-                    Text("\(provider) · 已配置取音接口").font(.caption).foregroundStyle(Color.polarMint)
+                    Text("\(provider) · 已配置取音接口").font(.caption).foregroundStyle(Color.paper)
                 } else if let qualities = lx.sources[line.id] {
                     let names = qualities.compactMap { quality in
                         SoundQuality.allCases.first { $0 != .auto && $0.lx == quality }?.name
                     }
                     Text("\(provider) · LX · \(names.joined(separator: " / "))")
-                        .font(.caption).foregroundStyle(Color.polarMint)
+                        .font(.caption).foregroundStyle(Color.paper)
                 } else {
                     Text(line.id == "wy" ? "\(provider) · 搜索与公开音频" : "\(provider) · 目录搜索")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if enabled, let status, !status.isEmpty {
-                    Text(status).font(MusicStyle.digits).foregroundStyle(Color.auroraLilac)
+                    Text(status).font(MusicStyle.digits).foregroundStyle(Color.muted)
                 }
             }
         }
+        .tint(.sodaMint)
         .sensoryFeedback(.selection, trigger: enabled)
     }
 }
@@ -612,7 +602,7 @@ private struct SourceImportReview: View {
             VStack(alignment: .leading, spacing: 18) {
                 Image(systemName: item.kind == .script ? "exclamationmark.shield.fill" : "list.bullet.rectangle")
                     .font(.largeTitle)
-                    .foregroundStyle(item.kind == .script ? Color.berry : Color.polarMint)
+                    .foregroundStyle(Color.paper)
                 Text(item.name).font(.title2.bold()).lineLimit(3)
                 if !item.detail.isEmpty { Text(item.detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(3) }
                 Label(item.link.flatMap { URL(string: $0)?.host } ?? "所选本地文件", systemImage: "doc.text")
@@ -636,12 +626,12 @@ private struct SourceImportReview: View {
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 7)
             }
             .buttonStyle(.borderedProminent)
-            .foregroundStyle(Color.midnight)
+            .foregroundStyle(Color.black)
             .padding()
         }
-        .background(Color.midnight.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(item.kind == .script ? "确认脚本来源" : "检查线路配置")
         .navigationBarTitleDisplayMode(.inline)
-        .tint(.polarMint)
+        .tint(.paper)
     }
 }

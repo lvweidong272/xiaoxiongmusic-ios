@@ -17,7 +17,7 @@ struct LibraryView: View {
     var body: some View {
         LibraryScreen(section: section, currentID: player.current?.id, playing: player.isPlaying)
             .preferredColorScheme(.dark)
-            .tint(.polarMint)
+            .tint(.paper)
     }
 }
 
@@ -92,32 +92,25 @@ private struct LibraryScreen: View {
         return store.library.playlists.first { $0.id == id }
     }
 
-    private var overview: Bool {
-        section == .home && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     var body: some View {
         ScrollViewReader { proxy in
-            List {
-                if overview {
-                    dashboard
+            Group {
+                if section == .home {
+                    List { dashboard }
+                        .scrollBounceBehavior(.always, axes: .vertical)
+                        .refreshable { await openSearch() }
                 } else {
-                    collection
+                    List { collection }
+                        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                                    prompt: "歌曲、歌手、专辑或曲风")
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
-            .background {
-                LinearGradient(colors: [.auroraLilac.opacity(0.11), .clear, .polarMint.opacity(0.04)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .background(Color.midnight)
-                    .ignoresSafeArea()
-            }
+            .background(Color.black.ignoresSafeArea())
             .navigationTitle(playlist?.name ?? section.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "歌曲、歌手、专辑或曲风")
+            .navigationBarTitleDisplayMode(section == .home ? .large : .inline)
             .toolbar { controls(proxy) }
             .onAppear {
                 visible = true
@@ -136,8 +129,11 @@ private struct LibraryScreen: View {
         .navigationDestination(item: $adding) { id in
             LibraryPlaylistPicker(playlistID: id)
         }
-        .navigationDestination(isPresented: $creating) {
-            LibraryPlaylistCreator(firstSong: firstSong)
+        .sheet(isPresented: $creating) {
+            NavigationStack { LibraryPlaylistCreator(firstSong: firstSong) }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(.black)
         }
         .confirmationDialog("从曲库移除歌曲？", isPresented: presented($removing),
                             titleVisibility: .visible, presenting: removing) { track in
@@ -164,11 +160,27 @@ private struct LibraryScreen: View {
         .libraryMessage(store, active: visible && adding == nil && !creating)
     }
 
+    @MainActor private func openSearch() {
+        guard store.path.last == .library, visible, !creating else { return }
+        store.path.append(.search(""))
+    }
+
     @ToolbarContentBuilder
     private func controls(_ proxy: ScrollViewProxy) -> some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             if store.isImporting {
                 ProgressView().accessibilityLabel("正在导入")
+            } else if section == .home {
+                Menu {
+                    Button("在线找歌", systemImage: "magnifyingglass", action: openSearch)
+                    Button("导入本地音乐和同名 LRC 歌词", systemImage: "folder.badge.plus") { pickingFiles = true }
+                    Button("私人电台", systemImage: "play") {
+                        store.startRadio(.personal)
+                        store.path.removeAll()
+                    }
+                    Button("为你推荐", systemImage: "music.note.list") { store.path.append(.section(.picks)) }
+                    Button("不再推荐", systemImage: "hand.thumbsdown") { store.path.append(.section(.disliked)) }
+                } label: { Label("更多曲库操作", systemImage: "ellipsis") }
             } else if section == .queue {
                 HStack(spacing: 16) {
                     Button {
@@ -201,29 +213,20 @@ private struct LibraryScreen: View {
 
     @ViewBuilder private var dashboard: some View {
         let library = store.library
-        VStack(spacing: 16) {
-            ListeningCard(library: library, findMusic: { store.path.append(.search("")) }) {
-                store.startRadio(.personal)
-                store.path.removeAll()
-            }
-            HStack(spacing: 10) {
-                shortcut(.section(.favorites), title: "我喜欢", icon: "heart.fill", accent: .berry,
+        VStack(spacing: 12) {
+            ListeningCard(library: library)
+                .padding(.bottom, 6)
+            HStack(spacing: 12) {
+                shortcut(.section(.favorites), title: "我喜欢", icon: "heart",
                          count: library.stats.values.filter(\.isFavorite).count)
-                shortcut(.downloads, title: "已下载", icon: "arrow.down.circle.fill", accent: .polarMint,
+                shortcut(.downloads, title: "已下载", icon: "arrow.down.to.line",
                          count: downloads.trackIDs.count)
             }
-            HStack(spacing: 10) {
-                shortcut(.section(.history), title: "最近听过", icon: "clock.arrow.circlepath", accent: .auroraLilac,
+            HStack(spacing: 12) {
+                shortcut(.section(.history), title: "最近听过", icon: "clock",
                          count: library.stats.values.filter { $0.lastPlayedAt != nil }.count)
-                shortcut(.section(.all), title: "全部歌曲", icon: "music.note.list", accent: .cyan,
+                shortcut(.section(.all), title: "全部歌曲", icon: "music.note.list",
                          count: library.collection.count)
-            }
-            HStack(spacing: 0) {
-                link(.picks, icon: "sparkles", count: nil)
-                if library.stats.values.contains(where: \.isDisliked) {
-                    Divider().frame(height: 20).padding(.horizontal, 14)
-                    link(.disliked, icon: "hand.thumbsdown", count: library.stats.values.filter(\.isDisliked).count)
-                }
             }
         }
         .padding(.vertical, 8)
@@ -231,128 +234,113 @@ private struct LibraryScreen: View {
 
         HStack {
             Text("我的歌单").font(.title3.bold())
-            Text("\(library.playlists.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Spacer()
             Button { beginPlaylist() } label: {
-                Label("新建", systemImage: "plus").font(MusicStyle.label)
-                    .foregroundStyle(Color.polarMint)
-                    .padding(.horizontal, 12).frame(height: 33)
-                    .glassPill(.polarMint).frame(minHeight: 44)
+                HStack(spacing: 5) {
+                    Image(systemName: "plus")
+                    Text("新建")
+                }
+                .font(.subheadline)
+                .foregroundStyle(Color.muted)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
         }
         .libraryRow()
         if library.playlists.isEmpty {
             Button { beginPlaylist() } label: {
-                Label("创建第一张歌单", systemImage: "music.note.list")
-                    .font(MusicStyle.label)
-                    .foregroundStyle(Color.auroraLilac)
-                    .frame(maxWidth: .infinity, minHeight: 68)
-                    .glassCard(.auroraLilac, radius: 16)
+                Text("创建第一张歌单").font(.subheadline).foregroundStyle(Color.muted)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
+            .buttonStyle(.borderless)
             .libraryRow()
         } else {
             ForEach(library.playlists) { list in
-                NavigationLink(value: AppRoute.section(.playlist(list.id))) {
-                    playlistLabel(list)
+                HStack(spacing: 8) {
+                    Button { store.path.append(.section(.playlist(list.id))) } label: {
+                        playlistLabel(list)
+                    }
+                    .buttonStyle(PlayerPressStyle(pressedScale: 0.98))
+                    Menu { playlistActions(list) } label: {
+                        Image(systemName: "ellipsis").foregroundStyle(Color.muted)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("管理歌单，\(list.name)")
                 }
-                .contextMenu {
-                    Button { adding = list.id } label: { Label("添加歌曲", systemImage: "plus") }
-                    Button(role: .destructive) { deleting = list } label: { Label("删除歌单", systemImage: "trash") }
-                }
+                .contextMenu { playlistActions(list) }
                 .swipeActions(allowsFullSwipe: false) {
                     Button(role: .destructive) { deleting = list } label: { Label("删除歌单", systemImage: "trash") }
                 }
                 .libraryRow()
             }
         }
-        VStack(alignment: .leading, spacing: 0) {
-            link(.cached, icon: "externaldrive", count: store.cachedIDs.count)
-            Text("播放时暂存的歌曲可能被系统清理。长期保留请使用下载。")
-                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 0) {
+            MusicStyle.divider
+            settingsRow("音源与播放", route: .sources)
+            settingsRow("临时缓存", route: .section(.cached))
         }
-        .padding(.vertical, 6)
-        .libraryRow()
-        Button { store.path.append(.sources) } label: {
-            HStack {
-                Label("音源与播放", systemImage: "slider.horizontal.3")
-                    .font(.headline).foregroundStyle(Color.polarMint)
-                Spacer()
-                Text(store.settings.quality.name).font(.subheadline).foregroundStyle(.secondary)
-                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 15).frame(minHeight: 56)
-            .glassCard(.polarMint, radius: 16)
-        }
-        .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
-        .libraryRow()
-        Button { pickingFiles = true } label: {
-            Label("导入本地音乐和同名 LRC 歌词", systemImage: "folder.badge.plus")
-                .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 52)
-        }
-        .disabled(store.isImporting)
-        .buttonStyle(.borderless)
+        .padding(.top, 15)
+        .padding(.bottom, 14)
         .libraryRow()
     }
 
-    private func shortcut(_ target: AppRoute, title: String, icon: String, accent: Color, count: Int) -> some View {
+    @ViewBuilder private func playlistActions(_ list: UserPlaylist) -> some View {
+        Button { adding = list.id } label: { Label("添加歌曲", systemImage: "plus") }
+        Button(role: .destructive) { deleting = list } label: { Label("删除歌单", systemImage: "trash") }
+    }
+
+    private func shortcut(_ target: AppRoute, title: String, icon: String, count: Int) -> some View {
         Button { store.path.append(target) } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Image(systemName: icon).font(.title2.bold()).foregroundStyle(accent)
-                    Spacer()
-                    Image(systemName: "arrow.up.right").font(.caption.bold()).foregroundStyle(.secondary)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
-                    Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
+            VStack(alignment: .leading, spacing: 5) {
+                Image(systemName: icon).font(.system(size: 21)).foregroundStyle(Color.paper)
+                    .frame(height: 24).padding(.bottom, 4)
+                Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.75)
+                Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(Color.muted)
             }
-            .padding(15)
-            .glassCard(accent, radius: 18)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .charcoalCard()
         }
         .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
     }
 
-    private func link(_ target: LibrarySection, icon: String, count: Int?) -> some View {
-        Button { store.path.append(.section(target)) } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon).foregroundStyle(Color.polarMint).frame(width: 20)
-                Text(target.title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                Spacer(minLength: 0)
-                if let count { Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
+    private func settingsRow(_ title: String, route: AppRoute) -> some View {
+        Button { store.path.append(route) } label: {
+            HStack {
+                Text(title).font(.body).foregroundStyle(Color.paper)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.muted)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(minHeight: 50)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
+        .buttonStyle(PlayerPressStyle(pressedScale: 0.99))
+        .rowDivider()
     }
 
     private func playlistLabel(_ list: UserPlaylist) -> some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Group {
                 if let track = store.library.track(list.trackIDs.first) {
-                    ArtworkView(track: track, thumbnail: true)
+                    ArtworkView(track: track, thumbnail: true).id(store.artworkRevision)
                 } else {
-                    Color.auroraLilac.opacity(0.14).overlay {
-                        Image(systemName: "music.note.list").font(.title3).foregroundStyle(Color.auroraLilac)
+                    Color.charcoal.overlay {
+                        Image(systemName: "music.note.list").font(.title3).foregroundStyle(Color.muted)
                     }
                 }
             }
-            .frame(width: 54, height: 54)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(list.name).font(.headline).lineLimit(1)
-                Text("\(list.trackIDs.count) 首").font(.caption).foregroundStyle(.secondary)
-            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(list.name).font(.body.weight(.medium)).lineLimit(1)
         }
-        .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(.auroraLilac, radius: 16)
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .accessibilityValue("\(list.trackIDs.count) 首")
     }
 
     @ViewBuilder private var collection: some View {
@@ -380,7 +368,7 @@ private struct LibraryScreen: View {
                     play(first, in: songs)
                 } label: {
                     Label("播放全部", systemImage: "play.circle.fill")
-                        .foregroundStyle(Color.polarMint).frame(minHeight: 44)
+                        .foregroundStyle(Color.paper).frame(minHeight: 44)
                 }
                 .buttonStyle(.borderless)
             }
@@ -399,7 +387,6 @@ private struct LibraryScreen: View {
         .libraryRow()
         if songs.isEmpty {
             emptyCollection
-                .glassCard(.auroraLilac)
                 .padding(.top, 10)
                 .libraryRow()
         } else {
@@ -412,12 +399,12 @@ private struct LibraryScreen: View {
                             Button { store.remove(song, from: playlist.id) } label: {
                                 Label("移出歌单", systemImage: "minus.circle")
                             }
-                            .tint(.orange)
+                            .tint(.raised)
                         } else if section == .disliked {
                             Button { store.toggleDislike(song) } label: {
                                 Label("恢复推荐", systemImage: "arrow.uturn.backward")
                             }
-                            .tint(.indigo)
+                            .tint(.raised)
                         } else if section != .queue {
                             Button(role: .destructive) { removing = song } label: {
                                 Label("从曲库移除", systemImage: "trash")
@@ -448,7 +435,7 @@ private struct LibraryScreen: View {
             } else {
                 Button { store.toggleFavorite(track) } label: {
                     Image(systemName: liked ? "heart.fill" : "heart")
-                        .foregroundStyle(liked ? Color.berry : .white.opacity(0.55))
+                        .foregroundStyle(liked ? Color.coral : .white.opacity(0.55))
                         .symbolEffect(.bounce, value: !reduceMotion && liked)
                         .frame(width: 44, height: 44)
                 }
@@ -462,7 +449,8 @@ private struct LibraryScreen: View {
             .buttonStyle(.borderless)
             .accessibilityLabel("《\(track.title)》的操作")
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
+        .rowDivider(inset: 61)
     }
 
     @ViewBuilder private func actions(_ track: Track) -> some View {
@@ -507,13 +495,13 @@ private struct LibraryScreen: View {
                 Label("曲库暂无匹配歌曲", systemImage: "magnifyingglass")
             } actions: {
                 Button("在线搜索「\(search)」") { store.path.append(.search(search)) }
-                    .lineLimit(1).buttonStyle(.bordered)
+                    .lineLimit(1).buttonStyle(.borderless)
             }
         } else if let playlist, !store.library.tracks.isEmpty {
             ContentUnavailableView {
                 Label("歌单还没有歌曲", systemImage: "music.note.list")
             } actions: {
-                Button("从曲库添加") { adding = playlist.id }.buttonStyle(.bordered)
+                Button("从曲库添加") { adding = playlist.id }.buttonStyle(.borderless)
             }
         } else if store.library.tracks.isEmpty {
             ContentUnavailableView {
@@ -522,8 +510,8 @@ private struct LibraryScreen: View {
                 Text("搜索喜欢的歌手，或到私人电台发现新歌。")
             } actions: {
                 Button("在线找歌") { store.path.append(.search("")) }
-                    .buttonStyle(.borderedProminent).foregroundStyle(Color.midnight)
-                Button("发现音乐") { store.path.append(.radio) }.buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent).foregroundStyle(Color.black)
+                Button("发现音乐") { store.path.append(.radio) }.buttonStyle(.borderless)
             }
         } else {
             switch section {
@@ -564,15 +552,15 @@ private struct LibraryPlaylistCreator: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Label("歌单名称", systemImage: "music.note.list")
-                    .font(.headline).foregroundStyle(Color.polarMint)
+                    .font(.headline).foregroundStyle(Color.paper)
                 TextField("给歌单起个名字", text: $playlistName)
                     .focused($editing)
                     .submitLabel(.done)
                     .onSubmit(createPlaylist)
                     .padding(16)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 15))
+                    .charcoalCard()
                 if !cleanName.isEmpty && !validName {
-                    Text("已有同名歌单，请换个名字。").font(.footnote).foregroundStyle(Color.berry)
+                    Text("已有同名歌单，请换个名字。").font(.footnote).foregroundStyle(Color.muted)
                 }
                 if let firstSong {
                     Text("创建后加入").font(.subheadline).foregroundStyle(.secondary)
@@ -582,10 +570,13 @@ private struct LibraryPlaylistCreator: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color.midnight.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle("新建歌单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("取消") { dismiss() }
+            }
             ToolbarItem(placement: .confirmationAction) {
                 Button("创建", action: createPlaylist).disabled(!validName)
             }
@@ -616,90 +607,29 @@ private struct LibraryPlaylistCreator: View {
 
 private struct ListeningCard: View {
     let library: MusicLibrary
-    let findMusic: () -> Void
-    let start: () -> Void
-    @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
-        let covers = artwork
-        let taste = topArtist
-        let canPlay = library.tracks.contains { !library.isDisliked($0) }
-        VStack(alignment: .leading, spacing: 12) {
-            Label("累计收听", systemImage: "waveform")
-                .font(.subheadline.weight(.semibold)).foregroundStyle(Color.polarMint)
-            HStack(spacing: 3) {
-                Text(timeText)
-                    .font(.system(.title, design: .rounded, weight: .bold))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.68)
-                Spacer(minLength: 0)
-            }
-            if let taste {
-                Text("常听  \(taste)").font(.subheadline).lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.72))
-            }
-            Button(action: canPlay ? start : findMusic) {
-                Label(canPlay ? "私人电台" : "在线找歌", systemImage: canPlay ? "play.fill" : "magnifyingglass")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(Color.midnight)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
-                    .background(Color.polarMint, in: Capsule())
-            }
-            .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
-        }
-        .padding(.trailing, textSize.isAccessibilitySize || covers.isEmpty ? 0 : 92)
-        .padding(20)
-        .background {
-            ZStack(alignment: .trailing) {
-                LinearGradient(colors: [.polarMint.opacity(0.17), .indigo.opacity(0.22), .auroraLilac.opacity(0.24)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                if covers.isEmpty {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 112, weight: .light))
-                        .foregroundStyle(Color.polarMint.opacity(0.13))
-                        .rotationEffect(.degrees(-14))
-                        .offset(x: 20)
-                        .accessibilityHidden(true)
-                } else if !textSize.isAccessibilitySize {
-                    ZStack {
-                        ForEach(covers.indices.reversed(), id: \.self) { index in
-                            let angle = Double(index) * 13 - 8
-                            ArtworkView(track: covers[index], thumbnail: true)
-                                .frame(width: 98, height: 98)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay { RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.23)) }
-                                .shadow(color: .black.opacity(0.4), radius: 10, y: 7)
-                                .rotationEffect(.degrees(angle))
-                                .offset(x: CGFloat(index) * 11, y: -CGFloat(index) * 9)
-                        }
-                    }
-                    .offset(x: -10, y: 10)
-                }
+        let seconds = min(999_999_999, max(0, library.totalListeningSeconds))
+        let time = seconds >= 3600 ? String(format: "%.1f", seconds / 3600) :
+            String(Int(seconds >= 60 ? seconds / 60 : seconds))
+        let unit = seconds >= 3600 ? "小时" : seconds >= 60 ? "分钟" : "秒"
+        VStack(alignment: .leading, spacing: 6) {
+            Text("累计收听").font(.subheadline).foregroundStyle(Color.muted)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(time).font(.largeTitle.bold()).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.68)
+                Text(unit).font(MusicStyle.label)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(MusicStyle.rim)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 17)
+        .padding(.vertical, 14)
+        .charcoalCard()
+        .accessibilityElement(children: .combine)
+        .contextMenu {
+            if let topArtist { Text("常听  \(topArtist)") }
+            Text("累计收听 \(Int(seconds)) 秒")
         }
-    }
-
-    private var artwork: [Track] {
-        var covers = Array(library.history.prefix(3))
-        guard covers.count < 3 else { return covers }
-        for track in library.collection.reversed() where !covers.contains(where: { $0.id == track.id }) {
-            covers.append(track)
-            if covers.count == 3 { break }
-        }
-        return covers
-    }
-
-    private var timeText: String {
-        let seconds = Int(min(999_999_999, max(0, library.totalListeningSeconds)))
-        if seconds < 60 { return "\(seconds) 秒" }
-        if seconds < 3_600 { return "\(seconds / 60) 分钟" }
-        return "\(seconds / 3_600) 时 \(seconds / 60 % 60) 分"
     }
 
     private var topArtist: String? {
@@ -732,17 +662,17 @@ private struct SongSummary: View {
                             .fill(.black.opacity(0.52))
                             .overlay {
                                 Image(systemName: playing ? "waveform" : "pause.fill")
-                                    .foregroundStyle(Color.polarMint)
+                                    .foregroundStyle(Color.paper)
                             }
                     }
                 }
             VStack(alignment: .leading, spacing: 4) {
                 Text(track.title).font(.body.weight(.medium))
-                    .foregroundStyle(selected ? Color.polarMint : .white)
+                    .foregroundStyle(Color.white)
                 Text(track.artist.isEmpty ? "未知歌手" : track.artist)
                     .font(.subheadline).foregroundStyle(.secondary)
                 if let reason {
-                    Text(reason).font(.caption).foregroundStyle(Color.auroraLilac)
+                    Text(reason).font(.caption).foregroundStyle(Color.muted)
                 }
             }
             .lineLimit(1)
@@ -779,7 +709,7 @@ private struct LibraryPlaylistPicker: View {
                         SongSummary(track: track)
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .font(.title2)
-                            .foregroundStyle(selected ? Color.polarMint : .white.opacity(0.38))
+                            .foregroundStyle(selected ? Color.paper : .white.opacity(0.38))
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
@@ -798,7 +728,7 @@ private struct LibraryPlaylistPicker: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.midnight.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(list?.name ?? "添加歌曲")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索曲库")
@@ -808,7 +738,7 @@ private struct LibraryPlaylistPicker: View {
 
 private extension View {
     func libraryRow() -> some View {
-        listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 16))
+        listRowInsets(EdgeInsets(top: 4, leading: MusicStyle.gutter, bottom: 4, trailing: MusicStyle.gutter))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
     }

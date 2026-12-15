@@ -34,20 +34,16 @@ struct WaveformView: View {
                 let width = geo.size.width
                 let progress = width * fraction
                 let path = bars(in: geo.size)
-                let ink = LinearGradient(colors: [.polarMint, .cyan, .auroraLilac, .berry],
-                                         startPoint: .leading, endPoint: .trailing)
                 ZStack(alignment: .leading) {
-                    path.fill(ink).opacity(touching ? 0.28 : 0.47)
-                    path.fill(ink)
+                    path.fill(Color.white.opacity(0.22))
+                    path.fill(Color.white)
                         .mask(alignment: .leading) {
                             Rectangle().frame(width: progress)
                         }
-                        .shadow(color: .polarMint.opacity(0.45), radius: 4)
                     if canSeek {
                         Capsule()
                             .fill(Color.white)
-                            .frame(width: touching ? 3 : 2, height: max(2, geo.size.height - 3))
-                            .shadow(color: .polarMint.opacity(0.85), radius: touching ? 7 : 3)
+                            .frame(width: touching ? 2.5 : 1.5, height: min(34, geo.size.height))
                             .overlay(alignment: .top) {
                                 Circle().fill(Color.white).frame(width: 10, height: 10)
                                     .opacity(touching ? 1 : 0)
@@ -75,14 +71,14 @@ struct WaveformView: View {
             .frame(minHeight: 44)
             HStack {
                 Text(TimeLabel.text(preview ?? time))
-                    .foregroundStyle(preview == nil ? Color.white.opacity(0.72) : .polarMint)
+                    .foregroundStyle(preview == nil ? Color.muted : .white)
                 Spacer()
                 if preview != nil {
                     Label("松开跳转", systemImage: "hand.draw")
-                        .foregroundStyle(Color.polarMint)
+                        .foregroundStyle(Color.paper)
                 }
                 Spacer()
-                Text(canSeek ? TimeLabel.text(duration) : "–:––").foregroundStyle(.white.opacity(0.64))
+                Text(canSeek ? TimeLabel.text(duration) : "–:––").foregroundStyle(Color.muted)
             }
             .font(MusicStyle.digits)
         }
@@ -113,16 +109,16 @@ struct WaveformView: View {
             return Path(roundedRect: CGRect(x: 0, y: size.height / 2 - 1, width: size.width, height: 2),
                         cornerRadius: 1)
         }
-        let count = min(samples.count, max(1, Int(size.width / 3.6)))
+        let count = min(samples.count, max(1, Int(size.width / 3)))
         let step = size.width / CGFloat(count)
-        let width = min(3, step * 0.64)
+        let width = min(1.45, step * 0.45)
         var path = Path()
         for i in 0..<count {
             let start = i * samples.count / count
             let end = (i + 1) * samples.count / count
             let value = CGFloat(samples[start..<end].max() ?? 0)
             let peak = value.isFinite ? min(1, max(0, value)) : 0
-            let height = max(2, (size.height - 6) * peak)
+            let height = max(2, min(26, size.height - 6) * peak)
             let bounds = CGRect(x: (CGFloat(i) + 0.5) * step - width / 2,
                                 y: (size.height - height) / 2, width: width, height: height)
             path.addRoundedRect(in: bounds, cornerSize: CGSize(width: width / 2, height: width / 2))

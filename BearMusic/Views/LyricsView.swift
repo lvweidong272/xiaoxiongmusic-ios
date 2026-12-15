@@ -81,7 +81,7 @@ struct LyricsView: View {
             } else {
                 VStack(spacing: 10) {
                     if geometry.size.height >= 175 {
-                        Image(systemName: "quote.bubble").font(.largeTitle).foregroundStyle(Color.polarMint)
+                        Image(systemName: "quote.bubble").font(.largeTitle).foregroundStyle(Color.paper)
                     }
                     if store.repairingID == track.id {
                         HStack {
@@ -95,8 +95,8 @@ struct LyricsView: View {
                     }
                     Button { store.path.append(.lyrics(track.id)) } label: {
                         Label("在线找歌词或粘贴 LRC", systemImage: "text.magnifyingglass")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Color.polarMint)
-                            .padding(.horizontal, 18).frame(minHeight: 44).glassPill(.polarMint)
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(Color.paper)
+                            .padding(.horizontal, 18).frame(minHeight: 44).background(Color.raised, in: Capsule())
                     }.buttonStyle(PlayerPressStyle())
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -144,26 +144,22 @@ struct LyricsView: View {
             seek(line.time)
             center(index, using: proxy)
         }
-        return HStack(spacing: 11) {
-            Capsule().fill(Color.polarMint)
-                .frame(width: 3, height: 24).opacity(current ? 1 : 0)
-            Text(line.text)
-                .font(.system(.title2, design: .rounded, weight: .bold))
-                .multilineTextAlignment(.leading).lineSpacing(5)
-                .foregroundStyle(current ? Color.polarMint : .white)
-                .opacity(focus.opacity)
-                .scaleEffect(focus.scale, anchor: .leading)
-        }
-        .frame(minHeight: 48)
-        .contentShape(Rectangle())
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: highlighted)
-        .simultaneousGesture(interaction(tap: jump))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { jump() }
-        .accessibilityAction(named: "歌词与封面") { showMenu() }
-        .accessibilityHint("跳到 \(TimeLabel.text(line.time))")
-        .accessibilityAddTraits(current ? .isSelected : [])
+        return Text(line.text)
+            .font(.title.bold())
+            .multilineTextAlignment(.leading).lineSpacing(5)
+            .foregroundStyle(.white)
+            .opacity(focus.opacity)
+            .scaleEffect(focus.scale, anchor: .leading)
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: highlighted)
+            .simultaneousGesture(interaction(tap: jump))
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { jump() }
+            .accessibilityAction(named: "歌词与封面") { showMenu() }
+            .accessibilityHint("跳到 \(TimeLabel.text(line.time))")
+            .accessibilityAddTraits(current ? .isSelected : [])
     }
 
     private func follow(using proxy: ScrollViewProxy) -> some View {
@@ -173,10 +169,9 @@ struct LyricsView: View {
             center(highlighted ?? 0, using: proxy)
         } label: {
             Label("跟随当前行", systemImage: "scope")
-                .font(MusicStyle.label).foregroundStyle(Color.polarMint)
+                .font(MusicStyle.label).foregroundStyle(Color.paper)
                 .padding(.horizontal, 15).frame(height: 37)
-                .background(Color.midnight.opacity(0.6), in: Capsule())
-                .glassPill(.polarMint)
+                .background(Color.raised, in: Capsule())
                 .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
                 .frame(minHeight: 44)
         }

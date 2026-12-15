@@ -23,40 +23,32 @@ enum AppRoute: Hashable {
 }
 
 extension Color {
-    static let polarMint = Color(red: 0.40, green: 1, blue: 0.89)
-    static let auroraLilac = Color(red: 0.71, green: 0.59, blue: 1)
-    static let berry = Color(red: 1, green: 0.45, blue: 0.66)
-    static let midnight = Color(red: 0.034, green: 0.045, blue: 0.096)
+    static let paper = Color.white.opacity(0.92)
+    static let muted = Color.white.opacity(0.52)
+    static let charcoal = Color(red: 20 / 255, green: 20 / 255, blue: 22 / 255)
+    static let raised = Color(red: 22 / 255, green: 22 / 255, blue: 24 / 255)
+    static let sodaMint = Color(red: 107 / 255, green: 232 / 255, blue: 194 / 255)
+    static let coral = Color(red: 1, green: 82 / 255, blue: 99 / 255)
 }
 
 enum MusicStyle {
-    static let corner: CGFloat = 20
-    static let gutter: CGFloat = 18
-    static let label = Font.system(.subheadline, design: .rounded, weight: .semibold)
-    static let digits = Font.system(.caption, design: .rounded, weight: .medium).monospacedDigit()
-    static let spring = Animation.interpolatingSpring(mass: 1, stiffness: 245, damping: 24)
-    static let rim = LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.05),
-                                             .white.opacity(0.1)],
-                                    startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let corner: CGFloat = 14
+    static let gutter: CGFloat = 20
+    static var divider: some View { Color.white.opacity(0.08).frame(height: 0.5) }
+    static let label = Font.system(.subheadline, weight: .semibold)
+    static let digits = Font.caption.monospacedDigit()
+    static let spring = Animation.interpolatingSpring(mass: 1, stiffness: 245, damping: 27)
 }
 
 extension View {
-    func glassCard(_ tint: Color = .white, radius: CGFloat = MusicStyle.corner) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return self
-            .background {
-                LinearGradient(colors: [tint.opacity(0.13), tint.opacity(0.025), .clear],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .background(.ultraThinMaterial)
-                    .clipShape(shape)
-            }
-            .overlay { shape.strokeBorder(MusicStyle.rim).allowsHitTesting(false) }
+    func charcoalCard(radius: CGFloat = MusicStyle.corner) -> some View {
+        background(Color.charcoal, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
     }
 
-    func glassPill(_ tint: Color = .white) -> some View {
-        background(tint.opacity(0.09), in: Capsule())
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay { Capsule().strokeBorder(MusicStyle.rim).allowsHitTesting(false) }
+    func rowDivider(inset: CGFloat = 0) -> some View {
+        overlay(alignment: .bottom) {
+            MusicStyle.divider.padding(.leading, inset).allowsHitTesting(false)
+        }
     }
 }
 
@@ -73,15 +65,19 @@ private struct MiniPlayer: View {
             HStack(spacing: 4) {
                 title(track)
                 transport
+                queueButton
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 8)
-            .background(Color.midnight.opacity(0.42), in: RoundedRectangle(cornerRadius: MusicStyle.corner))
-            .glassCard(.polarMint)
-            .overlay(alignment: .bottom) { progress(track).padding(.horizontal, 17) }
-            .shadow(color: .black.opacity(0.35), radius: 13, y: 7)
-            .padding(.horizontal, 12)
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
             .padding(.vertical, 7)
+            .background(Color.raised.opacity(0.80))
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .bottom) { progress(track).padding(.horizontal, 18) }
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .shadow(color: .black.opacity(0.38), radius: 12, y: 5)
+            .padding(.horizontal, 12)
+            .padding(.top, 20)
+            .padding(.bottom, 6)
             .sensoryFeedback(.selection, trigger: feedback)
         }
     }
@@ -90,16 +86,15 @@ private struct MiniPlayer: View {
         HStack(spacing: 12) {
             ArtworkView(track: track, thumbnail: true)
                 .id(store.artworkRevision)
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title).font(MusicStyle.label).foregroundStyle(.white)
                 Text(track.artist.isEmpty ? "未知歌手" : track.artist)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(Color.muted)
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "chevron.up").font(.caption.bold()).foregroundStyle(.secondary)
         }
         .id(track.id)
         .transition(.opacity)
@@ -135,9 +130,8 @@ private struct MiniPlayer: View {
             store.togglePlayback()
         } label: {
             ZStack {
-                Circle().fill(Color.polarMint).padding(3)
                 if busy {
-                    ProgressView().tint(.midnight)
+                    ProgressView().tint(.paper)
                     Image(systemName: "stop.fill").font(.system(size: 8))
                 } else {
                     Image(systemName: player.wantsPlayback ? "pause.fill" : "play.fill")
@@ -146,11 +140,28 @@ private struct MiniPlayer: View {
                         .symbolEffect(.bounce, value: reduceMotion ? false : player.wantsPlayback)
                 }
             }
-            .foregroundStyle(Color.midnight)
-            .frame(width: 46, height: 46)
+            .foregroundStyle(Color.paper)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(PlayerPressStyle())
         .accessibilityLabel(busy ? "停止载入" : player.wantsPlayback ? "暂停" : "播放")
+    }
+
+    private var queueButton: some View {
+        Button {
+            feedback &+= 1
+            if store.path.last == .queue { store.path.removeLast() }
+            else { store.path.append(.queue) }
+        } label: {
+            Image(systemName: "music.note.list")
+                .font(.system(size: 19))
+                .foregroundStyle(Color.paper)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlayerPressStyle())
+        .accessibilityLabel(store.path.last == .queue ? "收起播放队列" : "播放队列")
     }
 
     private func progress(_ track: Track) -> some View {
@@ -161,12 +172,12 @@ private struct MiniPlayer: View {
         return GeometryReader { geo in
             Capsule().fill(.white.opacity(0.16))
                 .overlay(alignment: .leading) {
-                    Capsule().fill(Color.polarMint)
+                    Capsule().fill(Color.white)
                         .frame(width: geo.size.width * CGFloat(fraction))
                         .animation(reduceMotion ? nil : .linear(duration: 0.18), value: fraction)
                 }
         }
-        .frame(height: 2)
+        .frame(height: 1)
         .accessibilityHidden(true)
     }
 
@@ -194,6 +205,7 @@ struct AppNavigation: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationDestination(for: AppRoute.self) { route in
                     destination(route)
+                        .background(Color.black.ignoresSafeArea())
                         .safeAreaInset(edge: .bottom, spacing: 0) {
                             MiniPlayer(player: store.player)
                         }

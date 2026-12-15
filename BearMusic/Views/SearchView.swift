@@ -77,28 +77,20 @@ struct SearchView: View {
                 .id(SearchLocation(term: term, scope: scope))
                 .scrollDismissesKeyboard(.interactively)
             }
-            .background {
-                ZStack {
-                    Color.midnight
-                    RadialGradient(colors: [.auroraLilac.opacity(0.17), .clear],
-                                   center: .topTrailing, startRadius: 0, endRadius: 355)
-                    RadialGradient(colors: [.polarMint.opacity(0.09), .clear],
-                                   center: .bottomLeading, startRadius: 0, endRadius: 360)
-                }.ignoresSafeArea()
-            }
+            .background(Color.black.ignoresSafeArea())
             .navigationTitle("搜索音乐")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: settings) {
-                        Image(systemName: "slider.horizontal.3").foregroundStyle(Color.polarMint)
+                        Image(systemName: "slider.horizontal.3").foregroundStyle(Color.paper)
                     }.accessibilityLabel("音源设置")
                 }
             }
         }
         .preferredColorScheme(.dark)
-        .tint(.polarMint)
+        .tint(.paper)
         .onAppear {
             guard !appeared else { return }
             appeared = true
@@ -148,15 +140,15 @@ struct SearchView: View {
     private var searchField: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
-                .foregroundStyle(editing ? Color.polarMint : .white.opacity(0.64))
-                .scaleEffect(editing && !reduceMotion ? 1.12 : 1)
+                .foregroundStyle(editing ? Color.paper : .white.opacity(0.64))
+                .scaleEffect(editing && !reduceMotion ? 1.04 : 1)
             TextField("歌曲、歌手或专辑", text: Binding(get: { input }, set: enter))
                 .focused($editing)
                 .submitLabel(.search)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .onSubmit { submit() }
-                .frame(minHeight: 50)
+                .frame(minHeight: 46)
             if !input.isEmpty {
                 Button {
                     enter("")
@@ -170,14 +162,8 @@ struct SearchView: View {
         }
         .padding(.leading, 17)
         .padding(.trailing, 5)
-        .glassCard(editing ? .polarMint : .auroraLilac, radius: 18)
-        .shadow(color: Color.polarMint.opacity(editing ? 0.12 : 0), radius: 14, y: 5)
+        .charcoalCard(radius: 12)
         .buttonStyle(PlayerPressStyle())
-        .overlay {
-            RoundedRectangle(cornerRadius: 18)
-                .stroke(editing ? Color.polarMint.opacity(0.55) : .white.opacity(0.1), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
         .animation(reduceMotion ? nil : MusicStyle.spring, value: editing)
     }
 
@@ -203,13 +189,13 @@ struct SearchView: View {
         let selected = scope == value
         return Button { select(value) } label: {
             Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
-            .foregroundStyle(selected ? Color.midnight : .white.opacity(0.8))
+            .foregroundStyle(selected ? Color.black : .white.opacity(0.8))
             .padding(.horizontal, 15)
             .frame(minHeight: 34)
-            .background(selected ? Color.polarMint : .white.opacity(0.065), in: Capsule())
+            .background(selected ? Color.paper : .charcoal, in: Capsule())
             .overlay(alignment: .trailing) {
                 if case .line(let id) = value, loading.contains(id) {
-                    Circle().fill(selected ? Color.midnight : .polarMint)
+                    Circle().fill(selected ? Color.black : .paper)
                         .frame(width: 4, height: 4).padding(.trailing, 6)
                 }
             }
@@ -249,7 +235,7 @@ struct SearchView: View {
                         Text(keyword)
                             .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity, minHeight: 45)
-                            .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 12))
+                            .background(Color.charcoal, in: Capsule())
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PlayerPressStyle())
@@ -268,7 +254,7 @@ struct SearchView: View {
                     Spacer()
                     Image(systemName: "arrow.right")
                 }.frame(minHeight: 54).contentShape(Rectangle())
-            }.foregroundStyle(Color.polarMint)
+            }.foregroundStyle(Color.paper)
             let recent = store.searchHistory.terms.filter {
                 $0 != term && $0.localizedStandardContains(term)
             }
@@ -309,7 +295,7 @@ struct SearchView: View {
                     if action.stopped {
                         Button("继续搜索") { submit() }
                     } else {
-                        ProgressView().controlSize(.small).tint(.polarMint)
+                        ProgressView().controlSize(.small).tint(.paper)
                         Text("正在获取更多结果").foregroundStyle(.secondary)
                     }
                 }
@@ -334,7 +320,7 @@ struct SearchView: View {
                         Text(checking != nil ? "停止检测" : checked.isEmpty ? "查找可播" :
                             checked.count >= songs.count ? "重新检测" : "再查一组")
                     }
-                }.foregroundStyle(Color.polarMint)
+                }.foregroundStyle(Color.paper)
                 Spacer()
                 if !checked.isEmpty {
                     Button(filtering ? "显示全部" : "仅看已验证 \(playable.count)") { filtering.toggle() }
@@ -423,7 +409,7 @@ struct SearchView: View {
             }
             Spacer()
             if !loading.isEmpty {
-                ProgressView().controlSize(.small).tint(.polarMint)
+                ProgressView().controlSize(.small).tint(.paper)
                 Button("停止") {
                     if case .next(let number, _) = action {
                         action = .stop(number)
@@ -478,7 +464,7 @@ struct SearchView: View {
 
     private func empty(_ title: String, hint: String) -> some View {
         VStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").font(.title2).foregroundStyle(Color.auroraLilac)
+            Image(systemName: "magnifyingglass").font(.title2).foregroundStyle(Color.muted)
             Text(title).font(.headline)
             Text(hint).font(.subheadline).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity).padding(.vertical, 36)
@@ -488,12 +474,12 @@ struct SearchView: View {
         let quality = key.flatMap { playable[$0] }
         return HStack(spacing: 5) {
             Text(lines.first { $0.id == source }?.name ?? source)
-                .foregroundStyle(Color.auroraLilac)
+                .foregroundStyle(Color.muted)
             if let quality {
                 Text("已验证 · " + quality)
-                    .foregroundStyle(Color.polarMint)
+                    .foregroundStyle(Color.paper)
                     .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.polarMint.opacity(0.12), in: Capsule())
+                    .background(Color.charcoal, in: Capsule())
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.85)))
             } else if let key, restricted.contains(key) {
                 Text("此线路受限").foregroundStyle(.secondary)
@@ -522,16 +508,6 @@ struct SearchView: View {
                     SearchCover(track: saved ?? track, remote: store.connection.constrained ? nil : track.online?.cover)
                         .frame(width: 54, height: 54)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .overlay(alignment: .bottomTrailing) {
-                            if let key = track.online?.key, playable[key] != nil {
-                                Image(systemName: "play.circle.fill")
-                                    .symbolRenderingMode(.palette)
-                                    .foregroundStyle(Color.midnight, Color.polarMint)
-                                    .font(.headline)
-                                    .padding(3)
-                                    .accessibilityHidden(true)
-                            }
-                        }
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).font(.body.weight(.medium)).lineLimit(1)
                         Text(track.artist.isEmpty ? "未知歌手" : track.artist)
@@ -553,14 +529,16 @@ struct SearchView: View {
                 store.toggleFavorite(track)
             } label: {
                 Image(systemName: favorite ? "heart.fill" : "heart")
-                    .foregroundStyle(favorite ? Color.berry : .white.opacity(0.58))
+                    .foregroundStyle(favorite ? Color.coral : .white.opacity(0.58))
                     .symbolEffect(.bounce, value: !reduceMotion && favorite)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PlayerPressStyle(haptic: true))
             .accessibilityLabel((favorite ? "取消收藏 " : "收藏 ") + track.title)
-        }.padding(.vertical, 4)
+        }
+        .padding(.vertical, 4)
+        .rowDivider(inset: 66)
     }
 
     private func enter(_ value: String) {
@@ -748,8 +726,7 @@ private struct SearchCover: View {
     }
 
     private var fallback: some View {
-        LinearGradient(colors: [.indigo.opacity(0.68), .auroraLilac.opacity(0.3)],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
+        Color.charcoal
             .overlay { Image(systemName: "music.note").foregroundStyle(.white.opacity(0.76)) }
     }
 }

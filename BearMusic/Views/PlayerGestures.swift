@@ -37,35 +37,26 @@ struct PlayerCover: View {
 
     private var scale: CGFloat {
         guard !reduceMotion else { return 1 }
-        let resting: CGFloat = playing ? 1 : 0.935
-        return resting - min(0.07, abs(displacement) / max(1, side) * 0.36)
+        let resting: CGFloat = playing ? 1 : 0.974
+        return resting - min(0.035, abs(displacement) / max(1, side) * 0.18)
     }
 
     private var changeTransition: AnyTransition {
         guard !reduceMotion else { return .opacity }
-        let distance = max(56, side * 0.55) * direction.sign
+        let distance = max(42, side * 0.32) * direction.sign
         return .asymmetric(
-            insertion: .offset(y: -distance).combined(with: .scale(scale: 0.92)).combined(with: .opacity),
-            removal: .offset(y: distance).combined(with: .scale(scale: 0.92)).combined(with: .opacity)
+            insertion: .offset(y: -distance).combined(with: .scale(scale: 0.97)).combined(with: .opacity),
+            removal: .offset(y: distance).combined(with: .scale(scale: 0.97)).combined(with: .opacity)
         )
     }
 
     var body: some View {
         ZStack {
-            let shape = RoundedRectangle(cornerRadius: min(26, side * 0.075), style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: min(17, side * 0.1), style: .continuous)
             CoverImage(image: artwork?.image, palette: palette)
                 .animation(reduceMotion ? nil : .easeIn(duration: 0.17), value: artwork?.trackID)
                 .frame(width: side, height: side)
                 .clipShape(shape)
-                .overlay { shape.strokeBorder(MusicStyle.rim) }
-                .overlay(alignment: .bottomTrailing) {
-                    Label("歌词", systemImage: "quote.bubble")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 11).frame(height: 31)
-                        .background(.black.opacity(0.48), in: Capsule())
-                        .overlay { Capsule().strokeBorder(.white.opacity(0.14)) }
-                        .padding(13)
-                }
                 .scaleEffect(scale)
                 .offset(y: reduceMotion ? 0 : displacement)
                 .id(track.id)
@@ -84,9 +75,7 @@ struct PlayerCover: View {
         .frame(width: side, height: side)
         .animation(reduceMotion ? .easeOut(duration: 0.12) : .smooth(duration: 0.33), value: track.id)
         .clipped()
-        .shadow(color: palette.glow.opacity(playing ? 0.48 : 0.12), radius: playing ? 26 : 14, y: 11)
-        .shadow(color: .black.opacity(0.22), radius: 14, y: 7)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.38), value: palette)
+        .shadow(color: .black.opacity(0.38), radius: 18, y: 10)
         .animation(reduceMotion ? nil : MusicStyle.spring, value: playing)
         .contentShape(Rectangle())
         .gesture(

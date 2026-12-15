@@ -57,13 +57,9 @@ struct LyricSearchView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            LinearGradient(colors: [.auroraLilac.opacity(0.14), .clear, .polarMint.opacity(0.05)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                .background(Color.midnight).ignoresSafeArea()
-        }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .tint(.polarMint)
+        .tint(.paper)
         .navigationTitle(preview == nil ? "选择歌词" : "歌词预览")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(preview != nil)
@@ -114,11 +110,11 @@ struct LyricSearchView: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(spacing: 0) {
                 field("歌名", binding: $title, id: .title)
-                Divider()
+                MusicStyle.divider
                 field("歌手", binding: $artist, id: .artist)
             }
             .padding(.horizontal, 15)
-            .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            .charcoalCard()
             Text("可修改搜索词，不会改动歌曲信息。联网搜索会将必要的曲目信息发送给可用来源和 LRCLIB。")
                 .font(.footnote).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -127,7 +123,7 @@ struct LyricSearchView: View {
                     Label("当前离线，改用粘贴歌词", systemImage: "doc.on.clipboard")
                         .frame(maxWidth: .infinity, minHeight: 48)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderless)
             } else if lookup != nil {
                 HStack(spacing: 12) {
                     ProgressView()
@@ -157,7 +153,7 @@ struct LyricSearchView: View {
                 }.frame(minHeight: 44)
                 CoverPicker(track: track, saving: $savingCover)
             }
-            .font(.subheadline.weight(.medium)).foregroundStyle(Color.polarMint)
+            .font(.subheadline.weight(.medium)).foregroundStyle(Color.paper)
         }
         if !choices.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -172,7 +168,7 @@ struct LyricSearchView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(15)
-                        .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                        .charcoalCard()
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -220,7 +216,7 @@ struct LyricSearchView: View {
                 .focused($focus, equals: .text)
                 .padding(10)
                 .frame(minHeight: 240, maxHeight: 360)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .charcoalCard()
                 .accessibilityLabel("带时间标记的 LRC 歌词")
             HStack {
                 PasteButton(payloadType: String.self) { values in
@@ -246,7 +242,7 @@ struct LyricSearchView: View {
                 Spacer(minLength: 0)
                 Text(item.source == "paste" ? "本机粘贴" : item.match.label)
                     .font(.caption.bold())
-                    .foregroundStyle(item.match == .alternative ? Color.orange : .polarMint)
+                    .foregroundStyle(item.match == .alternative ? Color.muted : .paper)
             }
             Text([item.artist, item.album].filter { !$0.isEmpty }.joined(separator: " · "))
                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
@@ -258,20 +254,20 @@ struct LyricSearchView: View {
                     Text("时长差 \(Int(abs(item.duration - track.duration).rounded())) 秒")
                 }
             }
-            .font(.caption.monospacedDigit()).foregroundStyle(Color.auroraLilac)
+            .font(.caption.monospacedDigit()).foregroundStyle(Color.muted)
         }
     }
 
     private func lyricPreview(_ item: LyricCandidate) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             candidateHeader(item).padding(20)
-            Divider()
+            MusicStyle.divider
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 17) {
                     ForEach(item.timeline.lines) { line in
                         HStack(alignment: .firstTextBaseline, spacing: 14) {
                             Text(TimeLabel.text(line.time))
-                                .font(.caption.monospacedDigit()).foregroundStyle(Color.polarMint)
+                                .font(.caption.monospacedDigit()).foregroundStyle(Color.paper)
                                 .frame(minWidth: 40, alignment: .trailing)
                             Text(line.text).font(.body).frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -297,7 +293,7 @@ struct LyricSearchView: View {
                     .buttonStyle(LyricsPrimaryButton())
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
-                .background(.ultraThinMaterial)
+                .background(Color.black)
             }
         }
     }
@@ -384,9 +380,9 @@ struct LyricRecovery: View {
             if showCover { CoverPicker(track: track, saving: $savingCover) }
         }
         .font(.subheadline.weight(.medium))
-        .foregroundStyle(Color.polarMint)
+        .foregroundStyle(Color.paper)
         .padding(16)
-        .glassCard(.polarMint, radius: 16)
+        .charcoalCard()
     }
 }
 
@@ -396,9 +392,9 @@ private struct LyricsPrimaryButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.headline)
-            .foregroundStyle(Color.midnight)
+            .foregroundStyle(Color.black)
             .frame(maxWidth: .infinity, minHeight: 50)
-            .background(Color.polarMint.opacity(enabled ? (configuration.isPressed ? 0.74 : 1) : 0.32),
+            .background(Color.paper.opacity(enabled ? (configuration.isPressed ? 0.74 : 1) : 0.32),
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(Rectangle())
     }
