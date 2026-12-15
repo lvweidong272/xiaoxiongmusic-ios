@@ -183,7 +183,8 @@ final class RadioTests: XCTestCase {
     }
 
     func testDJFiltersCalmFavoritesAndCatalogBeforeRankingAndPreload() {
-        let styles = ["轻音乐", "纯音乐", "助眠", "冥想", "白噪音", "轻钢琴", "古筝", "舒缓", "民谣", "Ambient"]
+        let styles = ["轻音乐", "纯音乐", "助眠", "冥想", "白噪音", "轻钢琴", "古筝", "舒缓", "民谣", "Ambient",
+                      "Easy Listening", "new AGE", "Instrumental", "Lo-Fi", "lofi", "Lo‑Fi", "Lo Fi"]
         let calm = styles.map { song("常听 \($0)", genre: $0) }
         let taste = RadioTaste(genres: styles, freshness: 0)
         let beat = song("夜跑节奏", genre: "House")
@@ -200,6 +201,20 @@ final class RadioTests: XCTestCase {
         }
         library.select(beat, in: [beat] + calm)
         XCTAssertNil(library.nextPlayable(in: .dj, automatic: false, offlineCache: nil))
+    }
+
+    func testDJIgnoresNonDanceTasteButPreservesFreshnessAndDancePreferences() {
+        let taste = RadioTaste(genres: ["轻音乐", "古典", "New Age", "电子"], freshness: 0.7)
+        let dance = RadioTaste(genres: ["电子"], freshness: 0.7)
+        XCTAssertEqual(DJSelection.rankingTaste(taste), dance)
+        let tracks = [song("古典舞曲"), song("Party Dance"), song("EDM"), song("电子舞曲")]
+        var library = MusicLibrary()
+        library.add(tracks)
+        for seed in 0..<12 {
+            var a = RadioTestRandom(state: UInt64(seed)), b = a
+            let mixed = library.radio(.dj, count: 4, now: now, using: &a, taste: taste)
+            XCTAssertEqual(mixed, library.radio(.dj, count: 4, now: now, using: &b, taste: dance))
+        }
     }
 
     func testColdStartSeedsRespectSelectedGenresMoodAndFavorites() throws {

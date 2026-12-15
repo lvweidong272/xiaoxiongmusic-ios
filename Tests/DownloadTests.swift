@@ -131,6 +131,74 @@ final class DownloadTests: XCTestCase {
     }
 
     @MainActor
+    func testReceiptIndexRestoresLegacyMatchesAndDropsDeletedFiles() async throws {
+        let store = makeStore()
+        let track = song()
+        store.start(track) { _ in self.remote() }
+        try await waitFor { store.jobs.isEmpty }
+        let file = try XCTUnwrap(store.url(for: track.id))
+        let receipt = file.deletingLastPathComponent().appendingPathComponent("Receipt.json")
+        var legacy = try XCTUnwrap(store.item(for: track))
+        legacy.duration = nil
+        try JSONEncoder().encode(legacy).write(to: receipt)
+        let restored = makeStore()
+        var sameSource = song()
+        sameSource.online = track.online
+        sameSource.title = "编辑后的标题"
+        XCTAssertEqual(restored.audio(for: sameSource)?.url, file)
+        let alternate = song()
+        XCTAssertNil(restored.audio(for: alternate))
+        var library = MusicLibrary()
+        library.add([track])
+        restored.restoreDurations(from: library)
+        XCTAssertEqual(restored.audio(for: alternate)?.url, file)
+        XCTAssertNil(restored.audio(for: song(duration: 12)))
+        var otherArtist = alternate
+        otherArtist.artist = "不同歌手"
+        XCTAssertNil(restored.audio(for: otherArtist))
+        try FileManager.default.removeItem(at: file)
+        XCTAssertNil(restored.audio(for: alternate))
+        XCTAssertNil(restored.audio(for: sameSource))
+        restored.remove(track.id)
+        XCTAssertTrue(restored.trackIDs.isEmpty)
+    }
+
+    @MainActor
+    func testFailedGETRetrySkipsExpiredPlayingURLAndDownloadsFreshOffer() async throws {
+        var track = song()
+        track.online = OnlineSong(source: "wy", songID: "42")
+        let store = makeStore()
+        let lx = LXSource(directory: root)
+        let expired = remote("missing") // The fixture returns HTTP 403 for this path.
+        let fresh = remote("audio")
+        var config = SourceConfig()
+        config.lines = config.lines.filter { $0.id == "wy" }
+        store.start(track) { song in
+            try await PlaybackResolver.find(song, config: config, lx: lx, constrained: false, offline: false,
+                downloadQuality: .exhigh, playing: expired, cloud: { _, _ in
+                    XCTFail("The initial request should reuse the playing URL")
+                    return .unknown
+                })
+        }
+        try await waitFor { store.job(for: track)?.error != nil }
+        XCTAssertTrue(store.items.isEmpty)
+        let retry = store.job(for: track)?.error != nil
+        store.start(track) { song in
+            try await PlaybackResolver.find(song, config: config, lx: lx, constrained: false, offline: false,
+                downloadQuality: .exhigh, playing: expired, forceRefresh: retry, cloud: { id, _ in
+                    XCTAssertEqual(id, "42")
+                    return .available(fresh.url, .exhigh)
+                }, verify: { url in
+                    XCTAssertEqual(url, fresh.url)
+                    return url
+                })
+        }
+        try await waitFor { store.jobs.isEmpty }
+        let saved = try XCTUnwrap(store.url(for: track.id))
+        XCTAssertEqual(try Data(contentsOf: saved), DownloadFixture.song)
+    }
+
+    @MainActor
     func testLosslessDownloadWinsAcrossCatalogIDsAndOnlineQualityChanges() async throws {
         let store = makeStore()
         let track = song()

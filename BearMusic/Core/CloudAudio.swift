@@ -81,8 +81,10 @@ actor CloudAudioLookup {
         session = URLSession(configuration: config)
     }
 
-    func get(_ id: String, standard: Bool) async -> CloudAudio {
-        await batch([id], standard: standard)[id] ?? .unknown
+    func get(_ id: String, standard: Bool, refresh: Bool = false) async -> CloudAudio {
+        let key = Key(id: id, standard: standard)
+        if refresh, case .available = recent[key]?.answer { recent[key] = nil }
+        return await batch([id], standard: standard)[id] ?? .unknown
     }
 
     func batch(_ ids: [String], standard: Bool) async -> [String: CloudAudio] {

@@ -33,11 +33,16 @@ final class DownloadStore: ObservableObject {
         }
     }
 
-    @Published private(set) var items: [Item]
+    @Published private(set) var items: [Item] {
+        didSet { rebuildIndex() }
+    }
     @Published private(set) var jobs: [Job] = []
     @Published var message: String?
     private let files: DownloadFiles
     private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var byID: [UUID: Item] = [:]
+    private var bySong: [String: Item] = [:]
+    private var byRecording: [SongMatch.RecordingKey: [Item]] = [:]
 
     var trackIDs: Set<UUID> { Set(items.map(\.id)) }
     var bytesUsed: Int { items.reduce(0) { $0 + $1.bytes } }
@@ -49,23 +54,49 @@ final class DownloadStore: ObservableObject {
                                   transport: transport, limit: byteLimit)
         self.files = files
         items = files.load()
+        rebuildIndex()
+    }
+
+    // Index receipt identities, never file validity. A deleted or truncated file
+    // must stop qualifying immediately, even without a published items change.
+    private func rebuildIndex() {
+        byID.removeAll(keepingCapacity: true)
+        bySong.removeAll(keepingCapacity: true)
+        byRecording.removeAll(keepingCapacity: true)
+        for item in items {
+            byID[item.id] = item
+            if bySong[item.songKey] == nil { bySong[item.songKey] = item }
+            if let key = SongMatch.recordingKey(title: item.title, artist: item.artist) {
+                byRecording[key, default: []].append(item)
+            }
+        }
     }
 
     /// Receipts written before 0.4.1 have no duration. Use the library without rewriting them.
     func restoreDurations(from library: MusicLibrary) {
-        for i in items.indices where items[i].duration == nil {
-            items[i].duration = library.track(items[i].id)?.duration
+        guard items.contains(where: { $0.duration == nil }) else { return }
+        let durations = Dictionary(library.tracks.map { ($0.id, $0.duration) }, uniquingKeysWith: { a, _ in a })
+        var restored = items
+        for i in restored.indices where restored[i].duration == nil {
+            restored[i].duration = durations[restored[i].id]
         }
+        items = restored
     }
 
     func item(for track: Track) -> Item? {
-        if let direct = items.first(where: { $0.id == track.id || $0.songKey == track.online?.key }),
-           files.url(for: direct) != nil { return direct }
-        guard track.online != nil else { return nil }
-        return items.first {
-            SongMatch.sameRecording(track, title: $0.title, artist: $0.artist, duration: $0.duration ?? 0)
-                && files.url(for: $0) != nil
+        match(track)?.item
+    }
+
+    private func match(_ track: Track) -> (item: Item, url: URL)? {
+        if let item = byID[track.id], let url = files.url(for: item) { return (item, url) }
+        guard let song = track.online, !items.isEmpty else { return nil }
+        if let item = bySong[song.key], let url = files.url(for: item) { return (item, url) }
+        guard let key = SongMatch.recordingKey(title: track.title, artist: track.artist),
+              let candidates = byRecording[key] else { return nil }
+        for item in candidates where SongMatch.compatibleDuration(track.duration, item.duration ?? 0) {
+            if let url = files.url(for: item) { return (item, url) }
         }
+        return nil
     }
 
     func job(for track: Track) -> Job? {
@@ -76,26 +107,26 @@ final class DownloadStore: ObservableObject {
     }
 
     func url(for id: UUID) -> URL? {
-        guard let item = items.first(where: { $0.id == id }) else { return nil }
+        guard let item = byID[id] else { return nil }
         return files.url(for: item)
     }
 
     func contains(_ id: UUID) -> Bool { url(for: id) != nil }
 
     func audio(for track: Track) -> ResolvedAudio? {
-        guard let item = item(for: track) else { return nil }
-        return audio(for: item.id)
+        guard let (item, url) = match(track) else { return nil }
+        return ResolvedAudio(url: url, quality: item.quality, source: item.source, cached: true, downloaded: true)
     }
 
     func audio(for id: UUID) -> ResolvedAudio? {
-        guard let item = items.first(where: { $0.id == id }), let url = files.url(for: item) else { return nil }
+        guard let item = byID[id], let url = files.url(for: item) else { return nil }
         return ResolvedAudio(url: url, quality: item.quality, source: item.source, cached: true, downloaded: true)
     }
 
     func start(_ track: Track, quality: SoundQuality = .exhigh, resolve: @escaping @MainActor (Track) async throws -> ResolvedAudio) {
         guard track.online != nil else { message = "这首歌已保存在本机。"; return }
         guard item(for: track) == nil else { return }
-        if let stale = items.first(where: { $0.id == track.id || $0.songKey == track.online?.key }) {
+        if let stale = byID[track.id] ?? track.online.flatMap({ bySong[$0.key] }) {
             remove(stale.id)
         }
         let existing = job(for: track)

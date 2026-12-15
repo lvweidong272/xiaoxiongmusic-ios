@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import XCTest
 #if SWIFT_PACKAGE
 @testable import BearCore
@@ -6,7 +9,37 @@ import XCTest
 @testable import BearMusic
 #endif
 
+private final class CloudOfferFixture: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let body = """
+        {"code":200,"data":[{"id":42,"code":200,"url":"https://m801.music.126.net/\(UUID()).mp3","br":320000}]}
+        """
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 final class CloudAudioTests: XCTestCase {
+    func testRetryRefreshesCloudOfferBeforeItsNormalExpiry() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudOfferFixture.self]
+        let lookup = CloudAudioLookup(configuration: config)
+        let first = await lookup.get("42", standard: false)
+        let cached = await lookup.get("42", standard: false)
+        let refreshed = await lookup.get("42", standard: false, refresh: true)
+        let current = await lookup.get("42", standard: false)
+        guard case .available = first, case .available = refreshed else { return XCTFail("Missing offers") }
+        XCTAssertEqual(first, cached)
+        XCTAssertNotEqual(first, refreshed)
+        XCTAssertEqual(current, refreshed)
+    }
+
     func testPublicQualityRequestBatchesIDsWithoutAccountData() throws {
         for limited in [true, false] {
             let request = try XCTUnwrap(CloudAudio.request(["42", "123"], standard: limited))

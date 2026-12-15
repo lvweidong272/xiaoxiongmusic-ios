@@ -90,7 +90,9 @@ struct DownloadButton: View {
     }
 
     private func start(_ song: Track, quality: SoundQuality) {
-        store.download(song, quality: quality, matches: matches)
+        // Both Retry and choosing another tier can restart a failed transfer.
+        let retry = downloads.job(for: song)?.error != nil
+        store.download(song, quality: quality, matches: matches, forceRefresh: retry)
         if let message = downloads.message {
             downloads.message = nil
             store.message = message
@@ -212,7 +214,7 @@ struct DownloadsView: View {
                 Spacer(minLength: 0)
                 if job.error != nil {
                     Button("重试") {
-                        store.download(job.track, quality: job.requested)
+                        store.download(job.track, quality: job.requested, forceRefresh: true)
                     }.font(.subheadline.weight(.medium))
                 }
                 Button { downloads.cancel(job.id) } label: {

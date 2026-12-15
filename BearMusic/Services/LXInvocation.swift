@@ -46,6 +46,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var validation: Task<Void, Never>?
     private var requests: [Int: Task<Void, Never>] = [:]
     private var requestCount = 0
+    private var requestFailure: LXError?
     private var phase = "starting"
 
     init(timeout: Duration, transport: LXTransport, session: LXWebSession? = nil,
@@ -171,7 +172,10 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             let supported = LXDefinition.supported(event.sources ?? [:])
             finish(supported.isEmpty ? .failure(LXError.incompatible) : .success(.ready(supported)))
         case "audio" where action == "musicUrl":
-            guard let text = event.text else { finish(.failure(LXError.failed)); return }
+            guard let text = event.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                finish(.failure(LXError.failed))
+                return
+            }
             validation = Task { [weak self, transport] in
                 do {
                     let url = try await transport.checkedURL(text)
@@ -191,7 +195,18 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                   requests.count < 4, requestCount < 12 else { finish(.failure(LXError.failed)); return }
             requestCount += 1
             requests[id] = Task { [weak self, transport] in
-                let response = try? await transport.perform(request)
+                let response: LXResponse?
+                do {
+                    let received = try await transport.perform(request)
+                    try Task.checkCancellation()
+                    if [408, 504].contains(received.statusCode) { self?.requestFailure = .timeout }
+                    else if received.statusCode == 429 || received.statusCode >= 500 { self?.requestFailure = .network }
+                    response = received
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if let failure = LXError.networkFailure(error) { self?.requestFailure = failure }
+                    response = nil
+                }
                 guard !Task.isCancelled, let self, self.result != nil else { return }
                 self.requests[id] = nil
                 var reply: [String: Any] = ["id": id]
@@ -218,8 +233,15 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         }
     }
 
-    private func finish(_ outcome: Result<LXOutput, Error>) {
+    private func finish(_ output: Result<LXOutput, Error>) {
         guard let result else { return }
+        // Let the script try its own fallbacks. Recover the native error only
+        // when the worker ultimately reports failure or empty lyrics.
+        var outcome = output
+        if case .failure(let error) = output, let requestFailure,
+           let reason = error as? LXError, reason == .failed || reason == .unavailableLyrics {
+            outcome = .failure(requestFailure)
+        }
         #if DEBUG
         if case .failure(let error) = outcome, let reason = error as? LXError {
             print("LX stage: \(phase), operation=\(action ?? "install"), result=\(reason)")

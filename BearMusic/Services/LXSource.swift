@@ -2,7 +2,18 @@ import Combine
 import Foundation
 
 enum LXError: LocalizedError {
-    case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, dns, unavailableLyrics, busy
+    case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, dns, network, unavailableLyrics, busy
+
+    static func networkFailure(_ error: Error) -> LXError? {
+        switch error {
+        case LXError.dns, URLError.cannotFindHost, URLError.dnsLookupFailed: return .dns
+        case LXError.timeout, URLError.timedOut: return .timeout
+        case LXError.network: return .network
+        case URLError.cancelled: return nil
+        case is URLError: return .network
+        default: return nil
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -10,7 +21,8 @@ enum LXError: LocalizedError {
         case .incompatible: return "音源未正确初始化，或未声明兼容的歌曲平台和音质。"
         case .unavailable: return "当前音源不支持这首歌的平台。"
         case .quality: return "当前音源不支持所选音质。"
-        case .timeout: return "音源响应超时，已停止脚本。"
+        case .timeout: return "音源响应超时，请稍后重试。"
+        case .network: return "音源连接失败，请检查网络或稍后重试。"
         case .failed: return "音源运行失败，请检查脚本兼容性或网络连接。"
         case .dns: return "无法解析音源域名，请检查网络或 DNS 设置后重试。"
         case .blocked: return "仅允许不含身份信息的公网 HTTPS 地址。"

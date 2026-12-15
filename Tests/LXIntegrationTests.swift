@@ -149,6 +149,65 @@ final class LXIntegrationTests: XCTestCase {
         XCTAssertNil(source.name)
     }
 
+    @MainActor
+    func testScriptRequestsPreserveNetworkErrorsAndAllowFallback() async throws {
+        let script = #"""
+        /** @name LX 请求错误分类 */
+        const { on, send, request, EVENT_NAMES } = lx;
+        on(EVENT_NAMES.request, ({ action, info }) => new Promise((resolve, reject) => {
+            const id = info.musicInfo.songmid;
+            request('https://api.example.test/' + id, (error, response, body) => {
+                if (id === 'fallback' && error) return resolve('[00:01]备用歌词');
+                if (action === 'lyric') return resolve(error || response.statusCode !== 200 ? '' : body);
+                if (id === 'offline' && error) return resolve('');
+                if (error) return reject(error);
+                resolve(body);
+            });
+        }));
+        send(EVENT_NAMES.inited, { sources: {
+            kw: { type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['320k'] }
+        }});
+        """#
+        let transport = LXTransport(isPublicHost: { _ in true }, send: { request in
+            switch request.url?.lastPathComponent {
+            case "dns": throw LXError.dns
+            case "timeout": throw URLError(.timedOut)
+            case "offline", "fallback": throw URLError(.notConnectedToInternet)
+            case "busy": return LXResponse(statusCode: 429, headers: [:], body: "")
+            default: return LXResponse(statusCode: 200, headers: [:], body: "")
+            }
+        })
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = LXSource(directory: directory, transport: transport)
+        try await source.install(script)
+        var item = track
+        item.online?.url = nil
+        let cases: [(String, LXError)] = [("dns", .dns), ("timeout", .timeout), ("offline", .network),
+                                         ("busy", .network), ("empty", .unavailableLyrics)]
+        for (id, expected) in cases {
+            item.online?.songID = id
+            do {
+                _ = try await source.lyrics(item)
+                XCTFail("Expected a specific lyric failure for \(id)")
+            } catch let error as LXError { XCTAssertEqual(error, expected, id) }
+        }
+        item.online?.songID = "fallback"
+        let recovered = try await source.lyrics(item)
+        XCTAssertEqual(recovered, "[00:01]备用歌词")
+        var config = SourceConfig()
+        config.lines = config.lines.filter { $0.id == "kw" }
+        for (id, expected) in cases.prefix(3) {
+            item.online?.songID = id
+            do {
+                _ = try await PlaybackResolver.find(item, config: config, lx: source, constrained: false,
+                    offline: false, downloadQuality: .exhigh)
+                XCTFail("Expected a specific playback failure for \(id)")
+            } catch let error as LXError { XCTAssertEqual(error, expected, id) }
+        }
+    }
+
     func testProxyDNSAndTransientLookupFailure() async throws {
         actor Lookup {
             var attempts = 0

@@ -96,7 +96,8 @@ extension MusicLibrary {
         }
         let eligible = Set(pool.map(\.id))
         let profile = mode == .dj ? known.filter(DJSelection.accepts) : known
-        let ranked = RecommendationEngine.rank(profile + pool, stats: stats, now: now, taste: taste)
+        let rankingTaste = mode == .dj ? DJSelection.rankingTaste(taste) : taste
+        let ranked = RecommendationEngine.rank(profile + pool, stats: stats, now: now, taste: rankingTaste)
         var familiar = [RadioChoice](), fresh = [RadioChoice](), deferred = [RadioChoice]()
         for entry in ranked where eligible.contains(entry.id) {
             let history = stats[entry.id] ?? ListeningStats()

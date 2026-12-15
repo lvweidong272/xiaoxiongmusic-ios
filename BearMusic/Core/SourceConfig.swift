@@ -119,18 +119,27 @@ struct SourceConfig: Equatable, Codable, Sendable {
 }
 
 enum SongMatch {
-    static func sameRecording(_ a: Track, _ b: Track) -> Bool {
-        sameRecording(a, title: b.title, artist: b.artist, duration: b.duration)
+    struct RecordingKey: Hashable {
+        let title: String
+        let performers: Set<String>
     }
 
-    static func sameRecording(_ track: Track, title: String, artist: String, duration: Double) -> Bool {
-        guard track.duration > 0, duration > 0,
-              abs(track.duration - duration) <= min(4, min(track.duration, duration) * 0.035) else { return false }
-        let name = compact(track.title)
-        guard !name.isEmpty, name == compact(title) else { return false }
-        let performers = artists(track.artist)
-        guard !performers.isEmpty, performers.isDisjoint(with: ["未知歌手", "unknown", "unknownartist"]) else { return false }
-        return performers == artists(artist)
+    static func recordingKey(title: String, artist: String) -> RecordingKey? {
+        let name = compact(title)
+        let performers = artists(artist)
+        guard !name.isEmpty, !performers.isEmpty,
+              performers.isDisjoint(with: ["未知歌手", "unknown", "unknownartist"]) else { return nil }
+        return RecordingKey(title: name, performers: performers)
+    }
+
+    static func compatibleDuration(_ a: Double, _ b: Double) -> Bool {
+        a > 0 && b > 0 && abs(a - b) <= min(4, min(a, b) * 0.035)
+    }
+
+    static func sameRecording(_ a: Track, _ b: Track) -> Bool {
+        guard compatibleDuration(a.duration, b.duration),
+              let key = recordingKey(title: a.title, artist: a.artist) else { return false }
+        return key == recordingKey(title: b.title, artist: b.artist)
     }
 
     private static func compact(_ s: String) -> String {

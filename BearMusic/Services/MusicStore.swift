@@ -16,8 +16,11 @@ final class MusicStore: ObservableObject {
     private var repairID = UUID()
     private var availableIDs: Set<UUID> {
         guard !downloads.items.isEmpty else { return cachedIDs }
-        let local = library.tracks.lazy.filter { $0.online != nil && self.downloads.audio(for: $0) != nil }
-        return cachedIDs.union(local.map(\.id))
+        var ids = cachedIDs
+        for track in library.tracks where track.online != nil && !ids.contains(track.id) {
+            if downloads.audio(for: track) != nil { ids.insert(track.id) }
+        }
+        return ids
     }
     var downloadedLabel: String? { currentAudio?.downloaded == true ? currentAudio?.label : nil }
     let connection = Connection()
@@ -152,12 +155,12 @@ final class MusicStore: ObservableObject {
         } catch { message = "搜索记录没能保存，请检查设备空间。" }
     }
 
-    func download(_ track: Track, quality: SoundQuality, matches: [Track] = []) {
+    func download(_ track: Track, quality: SoundQuality, matches: [Track] = [], forceRefresh: Bool = false) {
         let song = saved(track) ?? track
         if let current = library.current, sameSong(song, current) { cachingTask?.cancel() }
         downloads.start(song, quality: quality) { [weak self] track in
             guard let self else { throw CancellationError() }
-            return try await self.audioForDownload(track, quality: quality, matches: matches)
+            return try await self.audioForDownload(track, quality: quality, matches: matches, forceRefresh: forceRefresh)
         }
     }
 
@@ -165,7 +168,8 @@ final class MusicStore: ObservableObject {
         a.id == b.id || (a.online != nil && (a.online?.key == b.online?.key || SongMatch.sameRecording(a, b)))
     }
 
-    func audioForDownload(_ track: Track, quality: SoundQuality, matches: [Track] = []) async throws -> ResolvedAudio {
+    func audioForDownload(_ track: Track, quality: SoundQuality, matches: [Track] = [],
+                          forceRefresh: Bool = false) async throws -> ResolvedAudio {
         guard canWrite, track.online != nil, let item = collect([track]).first,
               item.id == track.id else { throw PlaybackResolver.Failure.unavailable }
         if item.queueOnly == true { library.update(item) }
@@ -173,7 +177,7 @@ final class MusicStore: ObservableObject {
         let playing = library.current.flatMap { sameSong(item, $0) ? currentAudio : nil }
         let audio = try await PlaybackResolver.find(item, config: settings, lx: lx,
             constrained: conserveData, offline: connection.offline, pool: matches.isEmpty ? catalogMatches : matches,
-            downloadQuality: quality, playing: playing)
+            downloadQuality: quality, playing: playing, forceRefresh: forceRefresh)
         try Task.checkCancellation()
         guard library.track(item.id) != nil else { throw CancellationError() }
         return audio
@@ -574,7 +578,7 @@ final class MusicStore: ObservableObject {
         player.cancelPreload()
         guard player.wantsPlayback else { return }
         let filesOnly = connection.offline || cachedQueue || conserveData
-        if filesOnly && !availableIDs.contains(track.id) { return }
+        if filesOnly && !cachedIDs.contains(track.id) && downloads.audio(for: track) == nil { return }
         preloadTask = Task { [weak self] in
             // Current-track buffering always wins. Give it a head start.
             try? await Task.sleep(for: .seconds(3))

@@ -60,17 +60,24 @@ enum DJSelection {
         "轻音乐", "輕音樂", "纯音乐", "純音樂", "民谣", "民謠", "助眠", "睡眠", "冥想", "白噪",
         "钢琴", "鋼琴", "古筝", "古箏", "舒缓", "舒緩", "催眠", "疗愈", "放松", "摇篮曲",
         "instrumental", "ambient", "piano", "meditation", "sleep", "white noise", "light music",
-        "relaxing", "lullaby", "guzheng", "folk"
+        "relaxing", "lullaby", "guzheng", "folk", "easy listening", "easy-listening",
+        "new age", "new-age", "lo-fi", "lo fi", "lofi"
     ]
 
     static func accepts(_ track: Track) -> Bool {
-        let labels = [track.title, track.artist, track.album, track.genre ?? ""].joined(separator: " ").lowercased()
+        let labels = [track.title, track.artist, track.album, track.genre ?? ""].joined(separator: " ")
+            .lowercased().replacingOccurrences(of: "‑", with: "-").replacingOccurrences(of: "–", with: "-")
         return !excluded.contains(where: labels.contains)
+    }
+
+    static func rankingTaste(_ taste: RadioTaste) -> RadioTaste {
+        let styles = taste.choices.filter { ["电子", "摇滚", "说唱", "爵士", "R&B"].contains($0) }
+        return RadioTaste(genres: styles, freshness: taste.ratio)
     }
 
     static func seeds(mood: String, taste: RadioTaste) -> [String] {
         if let scene = scenes[mood] { return [scene] }
-        let styles = taste.choices.filter { ["电子", "摇滚", "说唱", "爵士", "R&B"].contains($0) }
+        let styles = rankingTaste(taste).genres
         return styles.isEmpty ? alternatives.shuffled() : styles.shuffled().map { "\($0) DJ" }
     }
 }
