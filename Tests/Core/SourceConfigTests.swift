@@ -86,4 +86,46 @@ final class SourceConfigTests: XCTestCase {
         version.artist = "甲"
         XCTAssertFalse(SongMatch.sameRecording(original, version))
     }
+
+    func testCatalogCreditsAndQueriesKeepEditionGuestsAndDuration() {
+        let original = Track(title: "春风（完整版）（feat. 乙）", artist: "甲", album: "", filename: "", duration: 180)
+        XCTAssertEqual(SongMatch.queries(for: original), ["春风 甲 乙", "春风 甲"])
+        for performers in ["甲 Feat.乙", "乙／甲", "乙、甲", "甲 & 乙", "甲，乙", "乙,甲", "甲 feat. 乙", "甲（ft. 乙）"] {
+            let other = Track(title: "春风", artist: performers, album: "", filename: "", duration: 181)
+            XCTAssertTrue(SongMatch.sameRecording(original, other), performers)
+        }
+        var version = original
+        version.title = "春风 (Live)"
+        version.artist = "乙/甲"
+        XCTAssertFalse(SongMatch.sameRecording(original, version))
+        var live = original
+        live.title = "春风（现场版） (feat. 乙)"
+        XCTAssertTrue(SongMatch.sameRecording(live, version))
+        version.artist = "甲"
+        XCTAssertFalse(SongMatch.sameRecording(live, version))
+        version = original
+        version.duration = 186
+        XCTAssertFalse(SongMatch.sameRecording(original, version))
+        version.duration = 0
+        XCTAssertTrue(SongMatch.queries(for: version).isEmpty)
+        XCTAssertFalse(SongMatch.sameRecording(original, version))
+        version = original
+        version.title = "春风（伴奏）(feat. 乙)"
+        XCTAssertFalse(SongMatch.sameRecording(original, version))
+    }
+
+    func testGuideOnlyForEnabledCatalogWithoutPlaybackRoute() {
+        for source in ["qs", "kg", "kw", "tx"] {
+            var settings = SourceConfig()
+            let song = OnlineSong(source: source, songID: "42")
+            XCTAssertTrue(settings.catalogGuidance(for: song, scripts: [])?.contains("我的 → 音源与播放") == true)
+            XCTAssertNil(settings.catalogGuidance(for: song, scripts: [source]))
+            settings.audioEndpoint = "https://example.org/authorized"
+            XCTAssertNil(settings.catalogGuidance(for: song, scripts: []))
+            settings.audioEndpoint = nil
+            settings.lines.removeAll { $0.id == source }
+            XCTAssertNil(settings.catalogGuidance(for: song, scripts: []))
+        }
+        XCTAssertNil(SourceConfig().catalogGuidance(for: OnlineSong(source: "wy", songID: "42"), scripts: []))
+    }
 }

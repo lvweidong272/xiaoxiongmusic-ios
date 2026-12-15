@@ -10,17 +10,26 @@ let package = Package(
         .testTarget(name: "PlayerPresentationTests", dependencies: ["PlayerPresentation"], path: "Presentation/Tests"),
         .target(
             name: "BearCore",
-            path: "BearMusic",
+            path: ".",
             exclude: [
-                "BearMusicApp.swift", "Assets.xcassets", "Car", "Resources", "Views",
-                "Services/AudioCache.swift", "Services/AudioImporter.swift", "Services/DownloadStore.swift",
-                "Services/LXInvocation.swift", "Services/LXJavaScript.swift", "Services/LXSource.swift",
-                "Services/LXTransport.swift", "Services/MusicStore.swift", "Services/PlaybackResolver.swift",
-                "Playback/PlayerEngine.swift", "Playback/NowPlayingController.swift",
-                "Playback/WaveformStore.swift", "Playback/StreamPlayer.swift", "LaunchScreen.storyboard"
+                "BearMusic/BearMusicApp.swift", "BearMusic/Assets.xcassets", "BearMusic/Car",
+                "BearMusic/Resources", "BearMusic/Views", "BearMusic/LaunchScreen.storyboard",
+                "Tests", "Presentation", "scripts", "Config", "BearMusic.xcodeproj", "README.md",
+                "Features/Tests", "Features/DownloadSession.swift", "Features/RemoteCatalogView.swift",
+                "BearMusic/Services/AudioCache.swift", "BearMusic/Services/AudioImporter.swift",
+                "BearMusic/Services/DownloadStore.swift", "BearMusic/Services/LXInvocation.swift",
+                "BearMusic/Services/LXJavaScript.swift", "BearMusic/Services/LXSource.swift",
+                "BearMusic/Services/LXTransport.swift", "BearMusic/Services/MusicStore.swift",
+                "BearMusic/Services/PlaybackResolver.swift", "BearMusic/Playback/PlayerEngine.swift",
+                "BearMusic/Playback/NowPlayingController.swift", "BearMusic/Playback/WaveformStore.swift",
+                "BearMusic/Playback/StreamPlayer.swift"
             ],
-            sources: ["Core", "Playback/WaveformEnvelope.swift", "Playback/StreamPolicy.swift",
-                      "Services/LyricsLookup.swift", "Services/MetadataRepair.swift"]
+            sources: ["BearMusic/Core", "BearMusic/Playback/WaveformEnvelope.swift", "BearMusic/Playback/StreamPolicy.swift",
+                      "BearMusic/Services/LyricsLookup.swift", "BearMusic/Services/MetadataRepair.swift",
+                      "Features/RemoteCatalog.swift", "Features/DownloadJournal.swift"]
+        ),
+        .testTarget(
+            name: "FeatureTests", dependencies: ["BearCore"], path: "Features/Tests"
         ),
         .testTarget(
             name: "BearCoreTests",

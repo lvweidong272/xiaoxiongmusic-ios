@@ -49,6 +49,17 @@ struct MusicLibrary: Codable, Equatable, Sendable {
         return playlist
     }
 
+    // Bulk import retains queue-only songs in linear time and preserves remote order.
+    mutating func savePlaylist(_ name: String, tracks ordered: [Track]) -> Bool {
+        let available = Set(tracks.map(\.id))
+        var kept = Set<UUID>()
+        let ids = ordered.map(\.id).filter { available.contains($0) && kept.insert($0).inserted }
+        guard !ids.isEmpty, createPlaylist(name) != nil else { return false }
+        playlists[playlists.count - 1].trackIDs = ids
+        for i in tracks.indices where kept.contains(tracks[i].id) { tracks[i].queueOnly = nil }
+        return true
+    }
+
     mutating func deletePlaylist(_ id: UUID) {
         playlists.removeAll { $0.id == id }
     }

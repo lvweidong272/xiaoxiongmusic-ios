@@ -55,6 +55,26 @@ private final class DownloadFixture: URLProtocol, @unchecked Sendable {
     }
 }
 
+@MainActor
+private final class FixtureScheduler: DownloadScheduling {
+    var restored = Set<UUID>()
+    var transfers: [(token: UUID, url: URL, data: Data?)] = []
+    var cancelled = Set<UUID>()
+    var pausing = Set<UUID>()
+    var processing = 0
+
+    func reconnect(_ tokens: Set<UUID>) { restored = tokens }
+    func target(_ origin: URL, using transport: LXTransport) async throws -> URL {
+        try await transport.checkedURL(origin.absoluteString)
+    }
+    func start(_ token: UUID, url: URL, resume: Data?) { transfers.append((token, url, resume)) }
+    func pause(_ token: UUID) -> Bool { pausing.insert(token).inserted }
+    func cancel(_ token: UUID) { cancelled.insert(token) }
+    func handle(_ handler: @escaping () -> Void) { handler() }
+    func beginProcessing() { processing += 1 }
+    func endProcessing() { processing -= 1 }
+}
+
 final class DownloadTests: XCTestCase {
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
@@ -70,12 +90,13 @@ final class DownloadTests: XCTestCase {
     }
 
     @MainActor
-    private func makeStore(cache: AudioCache = .shared, limit: Int = 1_048_576) -> DownloadStore {
+    private func makeStore(cache: AudioCache = .shared, limit: Int = 1_048_576,
+                           scheduler: DownloadScheduling? = nil) -> DownloadStore {
         let transport = LXTransport(isPublicHost: { $0 == "download.invalid" }, send: { _ in
             throw URLError(.unsupportedURL)
         })
         return DownloadStore(directory: root, cache: cache, configuration: configuration,
-                             transport: transport, byteLimit: limit)
+                             transport: transport, byteLimit: limit, scheduler: scheduler)
     }
 
     private func song(duration: Double = 1) -> Track {
@@ -334,5 +355,142 @@ final class DownloadTests: XCTestCase {
         XCTAssertTrue(store.items.isEmpty)
         XCTAssertTrue(makeStore().trackIDs.isEmpty)
         XCTAssertNotNil(store.message)
+    }
+
+    private func resumeFixture() throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: [
+            "NSURLSessionDownloadURL": "https://download.invalid/audio",
+            "NSURLSessionResumeCurrentRequest": Data([1, 2, 3])
+        ], format: .binary, options: 0)
+    }
+
+    @MainActor
+    func testBackgroundPauseRelaunchResumeAndPublish() async throws {
+        let driver = FixtureScheduler()
+        let store = makeStore(scheduler: driver)
+        let track = song()
+        store.start(track, quality: .lossless) { _ in self.remote() }
+        try await waitFor { driver.transfers.count == 1 }
+        let first = driver.transfers[0].token
+        store.progress(first, bytes: 2000, total: DownloadFixture.song.count)
+        store.pause(track.id)
+        XCTAssertEqual(store.jobs.first?.phase, .pausing)
+        XCTAssertTrue(driver.pausing.contains(first))
+        let resume = try resumeFixture()
+        store.interrupted(first, status: 200, data: resume, error: CancellationError(), paused: true)
+        let next = FixtureScheduler()
+        let restored = makeStore(scheduler: next)
+        XCTAssertEqual(restored.jobs.first?.phase, .paused)
+        XCTAssertEqual(restored.jobs.first?.bytes, 2000)
+        restored.start(track, quality: .lossless) { _ in
+            XCTFail("A usable checkpoint must bypass resolution")
+            return self.remote()
+        }
+        try await waitFor { next.transfers.count == 1 }
+        let transfer = next.transfers[0]
+        XCTAssertNotEqual(first, transfer.token)
+        XCTAssertEqual(transfer.data, resume)
+        restored.interrupted(first, status: 403, data: nil, error: URLError(.cancelled))
+        XCTAssertEqual(restored.jobs.first?.token, transfer.token)
+        let file = root.appendingPathComponent("download.tmp")
+        try DownloadFixture.song.write(to: file)
+        let count = DownloadFixture.song.count
+        let response = try XCTUnwrap(HTTPURLResponse(url: transfer.url, statusCode: 206, httpVersion: nil,
+            headerFields: ["Content-Type":"audio/wav", "Content-Range":"bytes 2000-\(count - 1)/\(count)"]))
+        restored.received(transfer.token, file: file, response: response)
+        try await waitFor { restored.jobs.isEmpty }
+        XCTAssertEqual(restored.audio(for: track)?.quality, "exhigh")
+        XCTAssertEqual(next.processing, 0)
+        XCTAssertTrue(DownloadJournal(root: root).jobs().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(restored.url(for: track.id))), DownloadFixture.song)
+    }
+
+    @MainActor
+    func testInterruptedResumeExpiresAndRefreshIsBounded() async throws {
+        let driver = FixtureScheduler()
+        let store = makeStore(scheduler: driver)
+        let track = song()
+        var refreshes = 0
+        store.freshAudio = { _, quality in
+            XCTAssertEqual(quality, .hires)
+            refreshes += 1
+            return self.remote("fresh")
+        }
+        store.start(track, quality: .hires) { _ in self.remote() }
+        try await waitFor { driver.transfers.count == 1 }
+        let data = try resumeFixture()
+        store.interrupted(driver.transfers[0].token, status: nil, data: data, error: URLError(.networkConnectionLost))
+        XCTAssertEqual(store.jobs.first?.hasResumeData, true)
+        store.start(track, quality: .hires) { _ in XCTFail("Resume expected"); return self.remote() }
+        try await waitFor { driver.transfers.count == 2 }
+        XCTAssertEqual(driver.transfers.last?.data, data)
+        store.interrupted(driver.transfers[1].token, status: 403, data: data, error: URLError(.badServerResponse))
+        try await waitFor { driver.transfers.count == 3 }
+        XCTAssertEqual(driver.transfers.last?.url.lastPathComponent, "fresh")
+        XCTAssertNil(driver.transfers.last?.data)
+        store.interrupted(driver.transfers[2].token, status: 410, data: data, error: URLError(.badServerResponse))
+        XCTAssertEqual(store.jobs.first?.phase, .failed)
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertEqual(driver.processing, 0)
+    }
+
+    @MainActor
+    func testReconnectOrphanedTaskAndCancelDoNotPublish() async throws {
+        let driver = FixtureScheduler()
+        let original = makeStore(scheduler: driver)
+        let track = song()
+        original.start(track) { _ in self.remote() }
+        try await waitFor { !driver.transfers.isEmpty }
+        let token = driver.transfers[0].token
+        let next = FixtureScheduler()
+        let restored = makeStore(scheduler: next)
+        XCTAssertEqual(next.restored, [token])
+        restored.restoreMissing([token])
+        XCTAssertEqual(restored.jobs.first?.phase, .paused)
+        restored.start(track) { _ in self.remote("retry") }
+        try await waitFor { !next.transfers.isEmpty }
+        restored.cancel(track.id)
+        XCTAssertTrue(next.cancelled.contains(next.transfers[0].token))
+        restored.interrupted(next.transfers[0].token, status: nil, data: try resumeFixture(), error: CancellationError())
+        XCTAssertTrue(restored.jobs.isEmpty)
+        XCTAssertTrue(DownloadJournal(root: root).jobs().isEmpty)
+    }
+
+    @MainActor
+    func testRejectedResumeWithoutNewCheckpointRestartsWithFreshURL() async throws {
+        let driver = FixtureScheduler()
+        let store = makeStore(scheduler: driver)
+        let track = song()
+        store.freshAudio = { _, _ in self.remote("new") }
+        store.start(track) { _ in self.remote() }
+        try await waitFor { driver.transfers.count == 1 }
+        store.interrupted(driver.transfers[0].token, status: nil, data: try resumeFixture(), error: URLError(.timedOut))
+        store.start(track) { _ in XCTFail("Resume expected"); return self.remote() }
+        try await waitFor { driver.transfers.count == 2 }
+        store.interrupted(driver.transfers[1].token, status: nil, data: nil, error: URLError(.cannotOpenFile))
+        try await waitFor { driver.transfers.count == 3 }
+        XCTAssertNil(driver.transfers[2].data)
+        XCTAssertEqual(driver.transfers[2].url.lastPathComponent, "new")
+        XCTAssertEqual(store.jobs.first?.bytes, 0)
+        store.cancel(track.id)
+    }
+
+    @MainActor
+    func testRelaunchAcceptsCompletionAfterEmptySystemTaskSnapshot() async throws {
+        let driver = FixtureScheduler()
+        let store = makeStore(scheduler: driver)
+        let track = song()
+        store.start(track) { _ in self.remote() }
+        try await waitFor { !driver.transfers.isEmpty }
+        let transfer = driver.transfers[0]
+        let restored = makeStore(scheduler: FixtureScheduler())
+        restored.restoreMissing([transfer.token])
+        let file = root.appendingPathComponent("late.tmp")
+        try DownloadFixture.song.write(to: file)
+        let response = try XCTUnwrap(HTTPURLResponse(url: transfer.url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type":"audio/wav"]))
+        restored.received(transfer.token, file: file, response: response)
+        try await waitFor { restored.jobs.isEmpty }
+        XCTAssertEqual(restored.audio(for: track)?.quality, "exhigh")
     }
 }

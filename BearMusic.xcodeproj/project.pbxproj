@@ -9,6 +9,11 @@
 /* Begin PBXBuildFile section */
 		BB0000000000000000000040 /* PlayerPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000042 /* PlayerPresentation.swift */; };
 		BB0000000000000000000041 /* PlayerPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000043 /* PlayerPresentationTests.swift */; };
+		BB0000000000000000000060 /* RemoteCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000050 /* RemoteCatalog.swift */; };
+		BB0000000000000000000061 /* DownloadJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000051 /* DownloadJournal.swift */; };
+		BB0000000000000000000062 /* RemoteCatalogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000052 /* RemoteCatalogView.swift */; };
+		BB0000000000000000000063 /* DownloadSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000053 /* DownloadSession.swift */; };
+		BB0000000000000000000064 /* FeatureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000054 /* FeatureTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -28,6 +33,11 @@
 		BB0000000000000000000003 /* BearMusicTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = BearMusicTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0000000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB000000000000000000000C /* CarPlay.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CarPlay.entitlements; sourceTree = "<group>"; };
+		BB0000000000000000000050 /* RemoteCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteCatalog.swift; sourceTree = "<group>"; };
+		BB0000000000000000000051 /* DownloadJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadJournal.swift; sourceTree = "<group>"; };
+		BB0000000000000000000052 /* RemoteCatalogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteCatalogView.swift; sourceTree = "<group>"; };
+		BB0000000000000000000053 /* DownloadSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadSession.swift; sourceTree = "<group>"; };
+		BB0000000000000000000054 /* FeatureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/FeatureTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -66,6 +76,7 @@
 			children = (
 				BB0000000000000000000005 /* BearMusic */,
 				BB0000000000000000000044 /* Presentation */,
+				BB0000000000000000000049 /* Features */,
 				BB0000000000000000000006 /* Tests */,
 				BB000000000000000000000A /* Config */,
 				BB000000000000000000000B /* Products */,
@@ -97,6 +108,18 @@
 				BB0000000000000000000043 /* PlayerPresentationTests.swift */,
 			);
 			path = Presentation;
+			sourceTree = "<group>";
+		};
+		BB0000000000000000000049 /* Features */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000000000000000000050 /* RemoteCatalog.swift */,
+				BB0000000000000000000051 /* DownloadJournal.swift */,
+				BB0000000000000000000052 /* RemoteCatalogView.swift */,
+				BB0000000000000000000053 /* DownloadSession.swift */,
+				BB0000000000000000000054 /* FeatureTests.swift */,
+			);
+			path = Features;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -214,6 +237,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB0000000000000000000040 /* PlayerPresentation.swift in Sources */,
+				BB0000000000000000000063 /* DownloadSession.swift in Sources */,
+				BB0000000000000000000062 /* RemoteCatalogView.swift in Sources */,
+				BB0000000000000000000061 /* DownloadJournal.swift in Sources */,
+				BB0000000000000000000060 /* RemoteCatalog.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -222,6 +249,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB0000000000000000000041 /* PlayerPresentationTests.swift in Sources */,
+				BB0000000000000000000064 /* FeatureTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -284,14 +312,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Config/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.5.0;
+				MARKETING_VERSION = 0.6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaoxiong.music;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = NO;
@@ -303,14 +331,14 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Config/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.5.0;
+				MARKETING_VERSION = 0.6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiaoxiong.music;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = NO;

@@ -5,11 +5,11 @@ import FoundationNetworking
 
 /// Read-only catalog lookups. The result contains identifiers and display metadata only.
 enum CatalogSearch {
-    private typealias Object = [String: Any]
-    private static let pageSize = 20
+    typealias Object = [String: Any]
+    static let pageSize = 20
     private static let cursors = SearchCursors()
-    private static let requests = CatalogRequests()
-    private static let session: URLSession = {
+    static let requests = CatalogRequests()
+    static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
@@ -106,10 +106,12 @@ enum CatalogSearch {
         return urls
     }
 
-    static func makeRequest(_ term: String, source: String, page: Int, cursor: String? = nil) throws -> URLRequest {
+    static func makeRequest(_ term: String, source: String, page: Int, cursor: String? = nil,
+                            scope: SearchScope = .songs) throws -> URLRequest {
         guard (1...1_000).contains(page), !term.isEmpty, term.utf8.count <= 512 else {
             throw Failure.invalidQuery
         }
+        guard scope.supports(source) else { throw Failure.unsupported }
         let size = String(pageSize), number = String(page)
         let endpoint: String
         var parameters: [String: String]
@@ -125,7 +127,7 @@ enum CatalogSearch {
                           "platform": "WebFilter", "filter": "2", "iscorrection": "1"]
         case "wy":
             endpoint = "https://music.163.com/api/search/get/web"
-            parameters = ["s": term, "type": "1", "offset": String((page - 1) * pageSize), "limit": size]
+            parameters = ["s": term, "type": scope.cloudType, "offset": String((page - 1) * pageSize), "limit": size]
         case "tx":
             endpoint = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
             parameters = ["w": term, "p": number, "n": size, "format": "json", "t": "0", "cr": "1"]
@@ -201,7 +203,7 @@ enum CatalogSearch {
         return (tracks, next)
     }
 
-    private static func song(_ row: Object, source: String) -> Track? {
+    static func song(_ row: Object, source: String) -> Track? {
         var id: String, title: String, artist: String, duration: Double
         var album = "", cover = "", extra: [String: String] = [:]
         switch source {
@@ -227,10 +229,10 @@ enum CatalogSearch {
         case "wy":
             id = text(row["id"])
             title = text(row["name"])
-            artist = names(row["artists"])
-            let release = object(row["album"])
+            artist = names(row["artists"] ?? row["ar"])
+            let release = object(row["album"] ?? row["al"])
             album = text(release["name"])
-            duration = seconds(row["duration"]) / 1000
+            duration = seconds(row["duration"] ?? row["dt"]) / 1000
             cover = text(release["picUrl"])
             extra["albumID"] = text(release["id"])
         case "tx":
@@ -254,6 +256,8 @@ enum CatalogSearch {
             if duration <= 0 { duration = seconds(row["duration_ms"]) / 1000 }
             cover = text(row["cover_url"])
             extra["collectionID"] = text(row["collection_id"])
+            let trackID = text(row["track_id"])
+            if !trackID.isEmpty, trackID != id { extra["trackID"] = trackID }
         case "bili":
             id = text(row["bvid"])
             title = text(row["title"])
@@ -285,9 +289,9 @@ enum CatalogSearch {
         return track
     }
 
-    private static func object(_ value: Any?) -> Object { value as? Object ?? [:] }
+    static func object(_ value: Any?) -> Object { value as? Object ?? [:] }
 
-    private static func text(_ values: Any?...) -> String {
+    static func text(_ values: Any?...) -> String {
         for value in values {
             if let value = value as? String {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -299,7 +303,7 @@ enum CatalogSearch {
         return ""
     }
 
-    private static func names(_ value: Any?) -> String {
+    static func names(_ value: Any?) -> String {
         (value as? [Object] ?? []).map { text($0["name"], $0["singerName"]) }
             .filter { !$0.isEmpty }.joined(separator: " / ")
     }
@@ -315,7 +319,7 @@ enum CatalogSearch {
         return time
     }
 
-    private static func clean(_ value: String) -> String {
+    static func clean(_ value: String) -> String {
         value.replacingOccurrences(of: #"</?(?:em|b|emphasis)(?:\s[^>]*)?>"#, with: "",
                                     options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: "&quot;", with: "\"")
@@ -326,7 +330,7 @@ enum CatalogSearch {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func imageURL(_ raw: String) -> String? {
+    static func imageURL(_ raw: String) -> String? {
         let value = raw.hasPrefix("//") ? "https:" + raw : raw
         guard var parts = URLComponents(string: value), let host = parts.host?.lowercased(),
               parts.user == nil, parts.password == nil,

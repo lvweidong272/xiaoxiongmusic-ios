@@ -6,6 +6,14 @@ import XCTest
 #endif
 
 final class PlayerPresentationTests: XCTestCase {
+    func testPressIsBoundedAndReducedMotionNeverScales() {
+        XCTAssertEqual(PlayerMotion.scale(pressed: true, reduced: false, target: 0.7), 0.93)
+        XCTAssertEqual(PlayerMotion.scale(pressed: true, reduced: false, target: 0.99), 0.96)
+        XCTAssertEqual(PlayerMotion.scale(pressed: false, reduced: false), 1)
+        XCTAssertEqual(PlayerMotion.scale(pressed: true, reduced: true), 1)
+        XCTAssertLessThan(PlayerMotion.damping, 1)
+    }
+
     private let trackID = UUID(uuidString: "EA70ACF0-66A2-462C-AE40-DD4225010379")!
 
     func testArtworkPrefersFrequentVividHueAndDistinctAccent() {

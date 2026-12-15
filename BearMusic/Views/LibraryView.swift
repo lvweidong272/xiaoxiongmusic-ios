@@ -305,7 +305,7 @@ private struct LibraryScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .charcoalCard()
         }
-        .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
+        .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.96))
     }
 
     private func settingsRow(_ title: String, route: AppRoute) -> some View {
@@ -714,7 +714,7 @@ private struct LibraryPlaylistPicker: View {
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
+                .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.96))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .libraryRow()
             }

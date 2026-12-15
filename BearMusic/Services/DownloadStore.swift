@@ -2,6 +2,20 @@ import AVFoundation
 import Combine
 import Foundation
 
+/// The actual iOS driver and the fixture driver use the same token-based
+/// callbacks. The store owns retry, persistence and publication in both cases.
+@MainActor
+protocol DownloadScheduling: AnyObject {
+    func reconnect(_ tokens: Set<UUID>)
+    func target(_ origin: URL, using transport: LXTransport) async throws -> URL
+    func start(_ token: UUID, url: URL, resume: Data?)
+    func pause(_ token: UUID) -> Bool
+    func cancel(_ token: UUID)
+    func handle(_ handler: @escaping () -> Void)
+    func beginProcessing()
+    func endProcessing()
+}
+
 /// Explicit downloads live outside AudioCache. Each UUID directory is one complete
 /// recording plus a small receipt. A directory rename commits both files together.
 @MainActor
@@ -19,18 +33,16 @@ final class DownloadStore: ObservableObject {
         var duration: Double?
     }
 
-    struct Job: Identifiable {
-        var id: UUID { track.id }
-        let track: Track
-        let requested: SoundQuality
-        fileprivate let token = UUID()
-        var bytes = 0
-        var total: Int?
-        var error: String?
-        var fraction: Double? {
-            guard let total, total > 0 else { return nil }
-            return min(1, Double(bytes) / Double(total))
-        }
+    typealias Job = DownloadJob
+    typealias Resolve = @MainActor (Track) async throws -> ResolvedAudio
+    var freshAudio: (@MainActor (Track, SoundQuality) async throws -> ResolvedAudio)?
+    private let journal: DownloadJournal
+    private let transport: LXTransport
+    private var background: DownloadScheduling?
+
+    func handleEvents(_ handler: @escaping () -> Void) {
+        guard let background else { handler(); return }
+        background.handle(handler)
     }
 
     @Published private(set) var items: [Item] {
@@ -41,6 +53,7 @@ final class DownloadStore: ObservableObject {
     private let files: DownloadFiles
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var byID: [UUID: Item] = [:]
+    private var missingTransfers = Set<UUID>()
     private var bySong: [String: Item] = [:]
     private var byRecording: [SongMatch.RecordingKey: [Item]] = [:]
 
@@ -48,13 +61,31 @@ final class DownloadStore: ObservableObject {
     var bytesUsed: Int { items.reduce(0) { $0 + $1.bytes } }
 
     init(directory: URL = URL.applicationSupportDirectory, cache: AudioCache = .shared,
-         configuration: URLSessionConfiguration = .ephemeral, transport: LXTransport = .live,
-         byteLimit: Int = 512 * 1_048_576) {
-        let files = DownloadFiles(directory: directory, cache: cache, configuration: configuration,
+         configuration: URLSessionConfiguration? = nil, transport: LXTransport = .live,
+         byteLimit: Int = 512 * 1_048_576, scheduler: DownloadScheduling? = nil) {
+        self.transport = transport
+        journal = DownloadJournal(root: directory)
+        let files = DownloadFiles(directory: directory, cache: cache, configuration: configuration ?? .ephemeral,
                                   transport: transport, limit: byteLimit)
         self.files = files
         items = files.load()
         rebuildIndex()
+        for var job in journal.jobs() {
+            if byID[job.id] != nil { journal.remove(job.id); continue }
+            if !job.active && job.hasResumeData && journal.resumeData(for: job, quality: job.requested) == nil {
+                job.interrupt(paused: job.phase == .paused, error: job.error, saved: false)
+            }
+            jobs.append(job)
+        }
+        let tokens = Set(jobs.filter(\.active).map(\.token))
+        background = scheduler
+        #if canImport(UIKit)
+        if configuration == nil && scheduler == nil {
+            background = DownloadSession(owner: self, limit: byteLimit)
+        }
+        #endif
+        if let background { background.reconnect(tokens); return }
+        restoreMissing(tokens)
     }
 
     // Index receipt identities, never file validity. A deleted or truncated file
@@ -123,67 +154,204 @@ final class DownloadStore: ObservableObject {
         return ResolvedAudio(url: url, quality: item.quality, source: item.source, cached: true, downloaded: true)
     }
 
-    func start(_ track: Track, quality: SoundQuality = .exhigh, resolve: @escaping @MainActor (Track) async throws -> ResolvedAudio) {
+    func start(_ track: Track, quality: SoundQuality = .exhigh, resolve: @escaping Resolve) {
         guard track.online != nil else { message = "这首歌已保存在本机。"; return }
         guard item(for: track) == nil else { return }
-        if let stale = byID[track.id] ?? track.online.flatMap({ bySong[$0.key] }) {
-            remove(stale.id)
-        }
+        if let stale = byID[track.id] ?? track.online.flatMap({ bySong[$0.key] }) { remove(stale.id) }
         let existing = job(for: track)
-        if let existing, existing.error == nil { return }
-        guard tasks.count < 3 else { message = "已有 3 首歌正在下载，请稍后再试。"; return }
-        if let existing { cancel(existing.id) }
-        let job = Job(track: track, requested: quality)
+        guard existing?.active != true else { return }
+        guard jobs.filter(\.active).count < 3 else { message = "已有 3 首歌正在下载，请稍后再试。"; return }
+
+        var job = Job(track: track, requested: quality)
+        var resume: Data?
+        if let existing {
+            if existing.id == track.id, let data = journal.resumeData(for: existing, quality: quality) {
+                job.bytes = existing.bytes
+                job.total = existing.total
+                job.quality = existing.quality
+                job.source = existing.source
+                job.hasResumeData = true
+                job.resuming = true
+                resume = data
+            } else { journal.remove(existing.id) }
+            missingTransfers.remove(existing.token)
+            jobs.removeAll { $0.id == existing.id }
+        }
         jobs.insert(job, at: 0)
-        let id = job.id
-        tasks[id] = Task { [weak self, files] in
+        launch(job, resume: resume, resolve: resolve)
+    }
+
+    private func launch(_ job: Job, resume: Data?, resolve: @escaping Resolve) {
+        background?.beginProcessing()
+        tasks[job.id] = Task { [weak self, files] in
+            guard let self else { return }
+            defer { self.background?.endProcessing() }
             do {
                 try Task.checkCancellation()
-                let audio = try await resolve(track)
-                try Task.checkCancellation()
-                let item = try await files.stage(track, audio: audio, token: job.token) { [weak self] count, total in
-                    Task { @MainActor in
-                        guard let self, let index = self.jobs.firstIndex(where: { $0.token == job.token }),
-                              self.jobs[index].error == nil, self.jobs[index].bytes < count else { return }
-                        self.jobs[index].bytes = count
-                        self.jobs[index].total = total
-                    }
+                try self.journal.save(job)
+                if let resume, let background = self.background, let url = DownloadJournal.resumeURL(resume) {
+                    let checked = try await self.transport.checkedURL(url.absoluteString)
+                    try self.send(job, url: checked, background: background, resume: resume)
+                    return
                 }
-                // Checking the token and committing on the same actor prevents an old
-                // completion from publishing over a cancelled or retried download.
-                defer { files.discard(job.token) }
-                guard let self, self.jobs.contains(where: { $0.token == job.token }) else { return }
+                let audio = try await resolve(job.track)
                 try Task.checkCancellation()
-                try files.commit(item, token: job.token)
-                self.tasks[id] = nil
-                self.jobs.removeAll { $0.token == job.token }
-                self.items.insert(item, at: 0)
+                if let background = self.background, !audio.url.isFileURL {
+                    // System sessions can follow redirects without asking their
+                    // delegate. Resolve the actual GET (including legacy HTTP
+                    // Locations) with our foreground redirect policy first.
+                    let target = try await background.target(audio.url, using: self.transport)
+                    var remote = job
+                    remote.quality = audio.quality
+                    remote.source = audio.source
+                    try self.send(remote, url: target, background: background, resume: nil)
+                    return
+                }
+                let item = try await files.stage(job.track, audio: audio, token: job.token) { [weak self] count, total in
+                    Task { @MainActor in self?.progress(job.token, bytes: count, total: total) }
+                }
+                try self.complete(item, token: job.token)
             } catch {
-                guard let self, let index = self.jobs.firstIndex(where: { $0.token == job.token }) else { return }
-                self.tasks[id] = nil
-                if Task.isCancelled || error is CancellationError {
-                    self.jobs.remove(at: index)
-                } else if let network = error as? URLError {
-                    switch network.code {
-                    case .cannotFindHost, .dnsLookupFailed:
-                        self.jobs[index].error = LXError.dns.localizedDescription
-                    case .timedOut:
-                        self.jobs[index].error = "下载连接超时，请稍后重试。"
-                    default:
-                        self.jobs[index].error = "下载连接失败，请检查网络后重试。"
-                    }
-                } else if error is DownloadFailure || error is PlaybackResolver.Failure ||
-                          error is LXError || error is AudioEndpoint.Failure {
-                    self.jobs[index].error = error.localizedDescription
-                } else {
-                    self.jobs[index].error = "下载未完成，请检查网络和可用存储空间后重试。"
-                }
+                self.interrupted(job.token, status: (error as? DownloadHTTPError)?.status, data: nil, error: error)
             }
         }
     }
 
+    private func send(_ job: Job, url: URL, background: DownloadScheduling, resume: Data?) throws {
+        try Task.checkCancellation()
+        guard let i = jobs.firstIndex(where: { $0.token == job.token }) else { throw CancellationError() }
+        var transfer = job
+        transfer.phase = .transferring
+        try journal.save(transfer)
+        jobs[i] = transfer
+        tasks[job.id] = nil
+        background.start(job.token, url: url, resume: resume)
+    }
+
+    func accepts(_ token: UUID) -> Bool {
+        jobs.contains { $0.token == token && ($0.active || missingTransfers.contains(token)) }
+    }
+
+    func restoreMissing(_ tokens: Set<UUID>) {
+        for i in jobs.indices where tokens.contains(jobs[i].token) && jobs[i].active && tasks[jobs[i].id] == nil {
+            var job = jobs[i]
+            // Completed tasks can disappear from getAllTasks before their delegate
+            // callbacks run. A later event may still finish this exact attempt.
+            if job.phase == .transferring { missingTransfers.insert(job.token) }
+            let saved = journal.resumeData(for: job, quality: job.requested) != nil
+            job.interrupt(paused: true, error: nil, saved: saved)
+            jobs[i] = job
+            try? journal.save(job)
+        }
+    }
+
+    func progress(_ token: UUID, bytes: Int, total: Int?, reset: Bool = false) {
+        guard let i = jobs.firstIndex(where: { $0.token == token && $0.active }) else { return }
+        let previous = jobs[i].bytes
+        guard reset || previous == 0 || bytes - previous >= 262_144 || total == bytes else { return }
+        jobs[i].progress(bytes, total: total, reset: reset)
+        if reset || previous / 4_194_304 != bytes / 4_194_304 { try? journal.save(jobs[i]) }
+    }
+
+    func received(_ token: UUID, file: URL, response: HTTPURLResponse) {
+        guard accepts(token), let i = jobs.firstIndex(where: { $0.token == token }) else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        if missingTransfers.remove(token) != nil { jobs[i].resuming = jobs[i].hasResumeData }
+        jobs[i].phase = .checking
+        let job = jobs[i]
+        background?.beginProcessing()
+        tasks[job.id] = Task { [weak self, files] in
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard let self else { return }
+            defer { self.background?.endProcessing() }
+            do {
+                guard let url = response.url, let source = job.source, let quality = job.quality else {
+                    throw DownloadFailure.badSource
+                }
+                let audio = ResolvedAudio(url: url, quality: quality, source: source, cached: false)
+                let item = try await files.stage(job.track, audio: audio, token: token,
+                                                 received: (file, response, job.resuming)) { _, _ in }
+                try self.complete(item, token: token)
+            } catch {
+                self.interrupted(token, status: response.statusCode, data: nil, error: error)
+            }
+        }
+    }
+
+    private func complete(_ item: Item, token: UUID) throws {
+        defer { files.discard(token) }
+        try Task.checkCancellation()
+        guard accepts(token) else { return }
+        try files.commit(item, token: token)
+        journal.remove(item.id)
+        tasks[item.id] = nil
+        jobs.removeAll { $0.token == token }
+        items.insert(item, at: 0)
+    }
+
+    func interrupted(_ token: UUID, status: Int?, data: Data?, error: Error, paused: Bool = false) {
+        guard accepts(token), let i = jobs.firstIndex(where: { $0.token == token }) else { return }
+        if missingTransfers.remove(token) != nil { jobs[i].phase = .transferring }
+        let job = jobs[i]
+        tasks[job.id] = nil
+        let usable = data.flatMap(DownloadJournal.resumeURL) != nil
+        if !paused, job.shouldRefresh(status: status, producedResumeData: usable), let freshAudio {
+            journal.clearResume(job.id)
+            var replacement = Job(track: job.track, requested: job.requested)
+            replacement.refreshed = true
+            jobs[i] = replacement
+            launch(replacement, resume: nil) { try await freshAudio($0, job.requested) }
+            return
+        }
+        let problem: String
+        if DownloadJob.expired(status) {
+            problem = "下载地址已过期，重试将获取新地址。"
+        } else if let network = error as? URLError {
+            switch network.code {
+            case .cannotFindHost, .dnsLookupFailed: problem = LXError.dns.localizedDescription
+            case .timedOut: problem = "下载连接超时，请稍后重试。"
+            default: problem = "下载连接失败，请检查网络后重试。"
+            }
+        } else if error is DownloadFailure || error is PlaybackResolver.Failure ||
+                    error is LXError || error is AudioEndpoint.Failure {
+            problem = error.localizedDescription
+        } else {
+            problem = "下载未完成，请检查网络和可用存储空间后重试。"
+        }
+        var stopped = job
+        do {
+            try journal.checkpoint(&stopped, data: data, status: status, paused: paused, error: problem)
+        } catch {
+            journal.remove(job.id)
+            stopped.interrupt(paused: false, error: "无法保存断点，请检查存储空间。", saved: false)
+        }
+        jobs[i] = stopped
+    }
+
+    func pause(_ id: UUID) {
+        guard let i = jobs.firstIndex(where: { $0.id == id && $0.active }),
+              jobs[i].phase != .pausing, jobs[i].phase != .checking else { return }
+        let token = jobs[i].token
+        if jobs[i].phase == .transferring {
+            guard background?.pause(token) == true else { return }
+            jobs[i].phase = .pausing
+            return
+        }
+        tasks[id]?.cancel()
+        let job = jobs[i]
+        let data = job.hasResumeData ? journal.resumeData(for: job, quality: job.requested) : nil
+        interrupted(token, status: nil, data: data, error: CancellationError(), paused: true)
+    }
+
     func cancel(_ id: UUID) {
         tasks.removeValue(forKey: id)?.cancel()
+        if let job = jobs.first(where: { $0.id == id }) {
+            missingTransfers.remove(job.token)
+            background?.cancel(job.token)
+        }
+        journal.remove(id)
         jobs.removeAll { $0.id == id }
     }
 
@@ -198,7 +366,9 @@ final class DownloadStore: ObservableObject {
     }
 }
 
-private enum DownloadFailure: LocalizedError {
+struct DownloadHTTPError: Error { let status: Int }
+
+enum DownloadFailure: LocalizedError {
     case badSource, incomplete, large, unsupported, expired
     var errorDescription: String? {
         switch self {
@@ -294,7 +464,8 @@ private struct DownloadFiles: Sendable {
         try resource.setResourceValues(values)
     }
 
-    func stage(_ track: Track, audio: ResolvedAudio, token: UUID, progress: @escaping Progress) async throws -> Item {
+    func stage(_ track: Track, audio: ResolvedAudio, token: UUID,
+               received: (URL, HTTPURLResponse, Bool)? = nil, progress: @escaping Progress) async throws -> Item {
         guard let song = track.online else { throw DownloadFailure.badSource }
         let fm = FileManager.default
         let scratch = staging(token)
@@ -316,8 +487,20 @@ private struct DownloadFiles: Sendable {
                 progress(count, count)
             } else {
                 let url = try await transport.checkedURL(audio.url.absoluteString)
-                try await DownloadTransfer.receive(url, to: partial, limit: limit, configuration: configuration,
-                                                   transport: transport, progress: progress)
+                if let (file, response, resumed) = received {
+                    let count = size(file)
+                    guard count <= limit else { throw DownloadFailure.large }
+                    guard DownloadResponse.accepts(status: response.statusCode, mime: response.mimeType,
+                            range: response.value(forHTTPHeaderField: "Content-Range"), resumed: resumed,
+                            expected: response.expectedContentLength, bytes: count,
+                            encoded: response.value(forHTTPHeaderField: "Content-Encoding") != nil) else {
+                        throw DownloadFailure.incomplete
+                    }
+                    try fm.moveItem(at: file, to: partial)
+                } else {
+                    try await DownloadTransfer.receive(url, to: partial, limit: limit, configuration: configuration,
+                                                       transport: transport, progress: progress)
+                }
             }
             try Task.checkCancellation()
             let bytes = size(partial)

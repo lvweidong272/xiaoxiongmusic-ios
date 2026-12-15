@@ -152,7 +152,7 @@ struct LyricsView: View {
             .scaleEffect(focus.scale, anchor: .leading)
             .frame(minHeight: 48)
             .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: highlighted)
+            .animation(reduceMotion ? nil : MusicStyle.spring, value: highlighted)
             .simultaneousGesture(interaction(tap: jump))
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
@@ -180,7 +180,7 @@ struct LyricsView: View {
     }
 
     private func center(_ index: Int, using proxy: ScrollViewProxy) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.34)) {
+        withAnimation(reduceMotion ? nil : MusicStyle.spring) {
             proxy.scrollTo(index, anchor: .center)
         }
     }

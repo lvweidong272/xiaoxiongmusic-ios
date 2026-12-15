@@ -184,12 +184,21 @@ enum PlaybackResolver {
             matches.append(contentsOf: known.prefix(2))
             if matches.isEmpty {
                 if limitLookup && pool.contains(where: { $0.online?.source == line.id }) { continue }
-                let query = "\(track.title) \(track.artist)"
-                do {
-                    let result = try await CatalogSearch.search(query, source: line.id)
-                    matches = Array(result.filter { SongMatch.sameRecording(track, $0) }.prefix(2))
-                } catch CatalogSearch.Failure.rateLimited { throttled = true }
-                catch { try Task.checkCancellation() }
+                for query in SongMatch.queries(for: track).prefix(limitLookup ? 1 : 2) {
+                    guard Date() < deadline else { break }
+                    do {
+                        let result = try await CatalogSearch.search(query, source: line.id)
+                        matches = Array(result.lazy.filter { SongMatch.sameRecording(track, $0) }.prefix(2))
+                        if !matches.isEmpty { break }
+                    } catch CatalogSearch.Failure.rateLimited {
+                        throttled = true
+                        break
+                    } catch {
+                        try Task.checkCancellation()
+                        report(error)
+                        break
+                    }
+                }
             }
             let options = config.quality.levels(constrained: constrained, supported: line.levels)
             for candidate in matches {
@@ -209,11 +218,12 @@ enum PlaybackResolver {
                     }
                 }
                 do {
-                    // A catalog can also contain a copy of the failed playback URL.
-                    let skipStatic = forceRefresh && (song.url == playing?.url.absoluteString ||
-                        song.url == checked[song.key]?.audio.url.absoluteString ||
-                        (song.source == "wy" && CloudAudio.validID(song.songID)))
-                    if let result = try await direct(candidate, levels: options, lx: lx, skipStatic: skipStatic,
+                    // LX advertises its own tiers independently of the public catalog.
+                    let declared = lx.sources[line.id] ?? []
+                    let scriptLevels = SoundQuality.allCases.filter { $0 != .auto && declared.contains($0.lx) }
+                    let supported = line.levels + scriptLevels.map(\.rawValue)
+                    let directLevels = config.quality.levels(constrained: constrained, supported: supported)
+                    if let result = try await direct(candidate, levels: directLevels, lx: lx, skipStatic: forceRefresh,
                                                      cloud: lookup, verify: usable, report: report) { return result }
                 } catch Failure.restricted { restricted = true }
             }

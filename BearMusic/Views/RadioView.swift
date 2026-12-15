@@ -3,6 +3,8 @@ import SwiftUI
 struct RadioView: View {
     @EnvironmentObject private var store: MusicStore
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var stationPressed = false
     @State private var keyword = ""
     @State private var editingTaste = false
     @FocusState private var editingKeyword: Bool
@@ -92,6 +94,11 @@ struct RadioView: View {
         }
         .charcoalCard(radius: 16)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .scaleEffect(PlayerMotion.scale(pressed: stationPressed, reduced: reduceMotion, target: 0.96))
+        .animation(reduceMotion ? nil : MusicStyle.spring, value: stationPressed)
+        .simultaneousGesture(DragGesture(minimumDistance: 0).updating($stationPressed) { value, pressed, _ in
+            pressed = abs(value.translation.height) < 8 && abs(value.translation.width) < 8
+        })
     }
 
     @ViewBuilder private var stationButtons: some View {
@@ -105,7 +112,7 @@ struct RadioView: View {
             .background(Color.sodaMint, in: Capsule())
             .frame(minHeight: 44)
         }
-        .buttonStyle(PlayerPressStyle(haptic: true))
+        .buttonStyle(PlayerPressStyle(haptic: true, medium: true))
         .fixedSize(horizontal: true, vertical: false)
         Button {
             editingKeyword = false
@@ -157,7 +164,7 @@ struct RadioView: View {
                         } label: {
                             MoodCover(mood: mood)
                         }
-                        .buttonStyle(PlayerPressStyle(haptic: true))
+                        .buttonStyle(PlayerPressStyle(haptic: true, medium: true))
                         .accessibilityLabel("播放\(mood.rawValue)")
                     }
                 }

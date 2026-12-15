@@ -63,6 +63,13 @@ struct SourceConfig: Equatable, Codable, Sendable {
     var active: [SourceLine] { lines.filter(\.enabled) }
     var endpointSources: Set<String> { audioEndpoint == nil ? [] : AudioEndpoint.supported }
 
+    func catalogGuidance(for song: OnlineSong, scripts: Set<String>) -> String? {
+        guard ["qs", "kw", "kg", "tx"].contains(song.source),
+              let line = active.first(where: { $0.id == song.source }), song.url == nil,
+              !scripts.contains(song.source), !endpointSources.contains(song.source) else { return nil }
+        return "\(line.name)当前仅开启搜索目录，其他线路也没找到可播放的同一录音。可在「我的 → 音源与播放」导入你信任的兼容 LX JS 脚本，或配置已获授权的取音接口。"
+    }
+
     enum Issue: LocalizedError {
         case invalid, empty, tooLarge
         var errorDescription: String? {
@@ -125,8 +132,9 @@ enum SongMatch {
     }
 
     static func recordingKey(title: String, artist: String) -> RecordingKey? {
-        let name = compact(title)
-        let performers = artists(artist)
+        let parsed = credits(title: title, artist: artist)
+        let name = compact(parsed.title)
+        let performers = Set(parsed.artists.map(compact).filter { !$0.isEmpty })
         guard !name.isEmpty, !performers.isEmpty,
               performers.isDisjoint(with: ["未知歌手", "unknown", "unknownartist"]) else { return nil }
         return RecordingKey(title: name, performers: performers)
@@ -142,13 +150,61 @@ enum SongMatch {
         return key == recordingKey(title: b.title, artist: b.artist)
     }
 
-    private static func compact(_ s: String) -> String {
-        s.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "zh_CN"))
-            .filter { $0.isLetter || $0.isNumber }
+    /// Queries may be broader than identity. Every resulting candidate still
+    /// has to match the full performer set, edition and duration.
+    static func queries(for track: Track) -> [String] {
+        guard track.duration > 0, recordingKey(title: track.title, artist: track.artist) != nil else { return [] }
+        let parsed = credits(title: track.title, artist: track.artist)
+        let full = ([parsed.title] + parsed.artists).joined(separator: " ")
+        let short = ([parsed.title] + parsed.artists.prefix(1)).joined(separator: " ")
+        return (short == full ? [full] : [full, short]).filter { $0.utf8.count <= 512 }
     }
 
-    private static func artists(_ s: String) -> Set<String> {
-        let parts = s.components(separatedBy: CharacterSet(charactersIn: "/、,，＆&;；"))
-        return Set(parts.map(compact).filter { !$0.isEmpty })
+    private static let locale = Locale(identifier: "en_US_POSIX")
+    private static let featured = try? NSRegularExpression(
+        pattern: #"(?i)(?:\(\s*|\s+)(?:feat(?:uring)?|ft)(?:\.\s*|\s+)([^()]+?)\s*\)?$"#)
+    private static let artistFeature = try? NSRegularExpression(
+        pattern: #"(?i)(?:\(\s*|\s+)(?:feat(?:uring)?|ft)(?:\.\s*|\s+)"#)
+    private static let separators = CharacterSet(charactersIn: "/、,，＆&;；／")
+
+    private static func credits(title: String, artist: String) -> (title: String, artists: [String]) {
+        var name = title.folding(options: .widthInsensitive, locale: locale).trimmingCharacters(in: .whitespacesAndNewlines)
+        var credits = artist.folding(options: .widthInsensitive, locale: locale)
+        var live = false
+        // Only remove non-edition marketing labels. Preserve live, remix,
+        // instrumental, language and named concert variants as distinct keys.
+        for _ in 0..<4 {
+            if name.hasSuffix(")"), let open = name.lastIndex(of: "(") {
+                let label = compact(String(name[name.index(after: open)..<name.index(before: name.endIndex)]))
+                if ["完整版", "fullversion", "live", "live版", "现场", "现场版"].contains(label) {
+                    if label != "完整版" && label != "fullversion" { live = true }
+                    name = String(name[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continue
+                }
+            }
+            if name.contains("f") || name.contains("F"),
+               let match = featured?.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+               let range = Range(match.range, in: name), let guest = Range(match.range(at: 1), in: name) {
+                credits += "/" + name[guest]
+                name = String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            break
+        }
+        if live && !name.isEmpty { name += " Live" }
+        if credits.contains("f") || credits.contains("F"), let artistFeature {
+            credits = artistFeature.stringByReplacingMatches(in: credits, range: NSRange(credits.startIndex..., in: credits),
+                                                             withTemplate: "/")
+        }
+        var seen = Set<String>()
+        let performers = credits.components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "()"))) }
+            .filter { !$0.isEmpty && seen.insert(compact($0)).inserted }
+        return (name, performers)
+    }
+
+    private static func compact(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .widthInsensitive], locale: locale)
+            .filter { $0.isLetter || $0.isNumber }
     }
 }

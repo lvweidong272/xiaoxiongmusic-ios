@@ -4,15 +4,16 @@ import SwiftUI
 struct PlayerPressStyle: ButtonStyle {
     var haptic = false
     var pressedScale: CGFloat = 0.94
+    var medium = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1)
+            .scaleEffect(PlayerMotion.scale(pressed: configuration.isPressed, reduced: reduceMotion, target: pressedScale))
             .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.72),
+            .animation(reduceMotion ? nil : MusicStyle.spring,
                        value: configuration.isPressed)
-            .sensoryFeedback(.impact(weight: .light), trigger: configuration.isPressed) { _, pressed in
+            .sensoryFeedback(.impact(weight: medium ? .medium : .light), trigger: configuration.isPressed) { _, pressed in
                 haptic && pressed
             }
     }
@@ -45,7 +46,7 @@ struct PlayerCover: View {
         guard !reduceMotion else { return .opacity }
         let distance = max(42, side * 0.32) * direction.sign
         return .asymmetric(
-            insertion: .offset(y: -distance).combined(with: .scale(scale: 0.97)).combined(with: .opacity),
+            insertion: .offset(y: -distance).combined(with: .scale(scale: 0.93)).combined(with: .opacity),
             removal: .offset(y: distance).combined(with: .scale(scale: 0.97)).combined(with: .opacity)
         )
     }
@@ -73,7 +74,7 @@ struct PlayerCover: View {
             }
         }
         .frame(width: side, height: side)
-        .animation(reduceMotion ? .easeOut(duration: 0.12) : .smooth(duration: 0.33), value: track.id)
+        .animation(reduceMotion ? nil : MusicStyle.spring, value: track.id)
         .clipped()
         .shadow(color: .black.opacity(0.38), radius: 18, y: 10)
         .animation(reduceMotion ? nil : MusicStyle.spring, value: playing)

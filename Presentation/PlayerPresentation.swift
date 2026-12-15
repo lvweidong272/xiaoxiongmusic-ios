@@ -1,5 +1,15 @@
 import Foundation
 
+enum PlayerMotion {
+    static let response = 0.34
+    static let damping = 0.62
+
+    static func scale(pressed: Bool, reduced: Bool, target: CGFloat = 0.94) -> CGFloat {
+        guard pressed, !reduced else { return 1 }
+        return min(0.96, max(0.93, target))
+    }
+}
+
 enum SongDirection {
     case previous, next
 

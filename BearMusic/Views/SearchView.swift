@@ -6,7 +6,10 @@ struct SearchView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var editing: Bool
     @State private var input: String
-    @State private var scope = SearchScope.all
+    @State private var selection = CatalogSelection()
+    @State private var entries: [CatalogEntry] = []
+    @State private var catalogError: String?
+    private var scope: SearchLine { selection.line }
     @State private var action = SearchAction.typing
     @State private var pages = [String: SearchPage]()
     @State private var loading = Set<String>()
@@ -34,7 +37,7 @@ struct SearchView: View {
     }
 
     private var request: SearchRequest {
-        SearchRequest(term: term, scope: scope, enabled: lines.map(\.id), action: action)
+        SearchRequest(term: term, scope: scope, category: selection.scope, enabled: lines.map(\.id), action: action)
     }
 
     private var online: [Track] {
@@ -50,7 +53,7 @@ struct SearchView: View {
     }
 
     private var coverIDs: [String] {
-        guard store.settings.repair, request.targets.contains("wy"), !store.connection.constrained,
+        guard selection.scope == .songs, store.settings.repair, request.targets.contains("wy"), !store.connection.constrained,
               !store.connection.offline else { return [] }
         return (pages["wy"]?.tracks.suffix(20) ?? []).compactMap { $0.online?.songID }
     }
@@ -60,13 +63,15 @@ struct SearchView: View {
         Group {
             VStack(spacing: 0) {
                 searchField.padding(.horizontal, MusicStyle.gutter)
-                if !term.isEmpty || scope != .all { sourcePicker }
+                if !term.isEmpty && action != .typing { sourcePicker }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if term.isEmpty {
                             welcome
                         } else if action == .typing {
                             suggestions
+                        } else if selection.scope != .songs {
+                            catalogResults
                         } else {
                             results
                         }
@@ -74,7 +79,8 @@ struct SearchView: View {
                     .padding(.horizontal, MusicStyle.gutter)
                     .padding(.bottom, 40)
                 }
-                .id(SearchLocation(term: term, scope: scope))
+                .id(SearchLocation(term: term, scope: scope, category: selection.scope))
+                .overlay(alignment: .topTrailing) { sourceMenu }
                 .scrollDismissesKeyboard(.interactively)
             }
             .background(Color.black.ignoresSafeArea())
@@ -142,7 +148,7 @@ struct SearchView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(editing ? Color.paper : .white.opacity(0.64))
                 .scaleEffect(editing && !reduceMotion ? 1.04 : 1)
-            TextField("歌曲、歌手或专辑", text: Binding(get: { input }, set: enter))
+            TextField("单曲、歌单、专辑或歌手", text: Binding(get: { input }, set: enter))
                 .focused($editing)
                 .submitLabel(.search)
                 .autocorrectionDisabled()
@@ -167,44 +173,166 @@ struct SearchView: View {
         .animation(reduceMotion ? nil : MusicStyle.spring, value: editing)
     }
 
+    private var sourceName: String {
+        if case .line(let id) = scope { return lines.first { $0.id == id }?.name ?? "全部" }
+        return "全部"
+    }
+
     private var sourcePicker: some View {
-        ScrollViewReader { reader in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    chip(.all, title: "全部")
-                    ForEach(lines) { line in
-                        chip(.line(line.id), title: line.name)
-                    }
+        HStack(spacing: 0) {
+            ForEach(SearchScope.allCases, id: \.self) { category in
+                let active = selection.scope == category
+                Button {
+                    collapse()
+                    guard !active else { return }
+                    resetChecks()
+                    selection.scope = category
+                    entries = []
+                    catalogError = nil
+                    action = .submit(UUID())
+                } label: {
+                    Text(category.rawValue)
+                        .font(.system(size: 16, weight: active ? .bold : .regular))
+                        .foregroundStyle(active ? Color.white : .muted)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(minWidth: 40, maxWidth: 56, minHeight: 44)
+                        .overlay(alignment: .bottom) {
+                            Capsule().fill(Color.sodaMint).frame(width: 21, height: 2)
+                                .opacity(active ? 1 : 0)
+                        }
+                        .contentShape(Rectangle())
                 }
-                .padding(.horizontal, MusicStyle.gutter)
-                .padding(.vertical, 8)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
-            .onChange(of: scope) { _, value in
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { reader.scrollTo(value, anchor: .center) }
+            Spacer(minLength: 5)
+            Button {
+                editing = false
+                withAnimation(reduceMotion ? nil : MusicStyle.spring) { selection.expanded.toggle() }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(sourceName).lineLimit(1).minimumScaleFactor(0.82)
+                    Image(systemName: "chevron.down").font(.caption2.bold())
+                        .rotationEffect(.degrees(selection.expanded && !reduceMotion ? 180 : 0))
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 12).frame(height: 32)
+                .background(Color.charcoal, in: Capsule())
+                .frame(maxWidth: 104, minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("音源，\(sourceName)")
+            .accessibilityValue(selection.expanded ? "已展开" : "已收起")
+        }
+        .buttonStyle(PlayerPressStyle(haptic: true))
+        .padding(.horizontal, MusicStyle.gutter)
+        .padding(.vertical, 6)
+        .animation(reduceMotion ? nil : MusicStyle.spring, value: selection.scope)
+    }
+
+    @ViewBuilder private var sourceMenu: some View {
+        if selection.expanded {
+            ZStack(alignment: .topTrailing) {
+                Color.clear.contentShape(Rectangle()).onTapGesture { collapse() }
+                ScrollView {
+                    VStack(spacing: 0) {
+                        option(.all, name: "全部")
+                        ForEach(lines) { line in
+                            MusicStyle.divider
+                            option(.line(line.id), name: line.name)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+                .frame(width: 154)
+                .frame(maxHeight: CGFloat(lines.count + 1) * 45)
+                .background(Color.raised, in: RoundedRectangle(cornerRadius: MusicStyle.corner))
+                .shadow(color: .black.opacity(0.42), radius: 12, y: 8)
+                .padding(.trailing, MusicStyle.gutter)
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.64, anchor: .topTrailing).combined(with: .opacity))
+            }
+            .transition(.opacity)
+            .accessibilityAction(.escape) { collapse() }
+        }
+    }
+
+    private func option(_ value: SearchLine, name: String) -> some View {
+        Button { select(value) } label: {
+            HStack {
+                Text(name).font(MusicStyle.label).lineLimit(1)
+                Spacer()
+                if scope == value { Image(systemName: "checkmark").font(.footnote.bold()) }
+            }
+            .frame(height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(PlayerPressStyle(haptic: true))
+        .accessibilityAddTraits(scope == value ? .isSelected : [])
+    }
+
+    private func collapse() {
+        withAnimation(reduceMotion ? nil : MusicStyle.spring) { selection.expanded = false }
+    }
+
+    @ViewBuilder private var catalogResults: some View {
+        if term.utf8.count > 512 {
+            empty("搜索词太长", hint: "缩短关键词后再试。")
+        } else if request.targets.isEmpty {
+            let available = lines.first { selection.scope.supports($0.id) }
+            VStack(spacing: 12) {
+                Text(available == nil ? "请启用小云源搜索\(selection.scope.rawValue)" :
+                        "\(sourceName)暂不支持搜索\(selection.scope.rawValue)")
+                    .font(.subheadline).foregroundStyle(Color.muted)
+                Button {
+                    if let available { select(.line(available.id)) } else { settings() }
+                } label: {
+                    Text(available.map { "切换到\($0.name)" } ?? "前往音源设置")
+                        .font(MusicStyle.label).padding(.horizontal, 18).frame(height: 44)
+                        .background(Color.charcoal, in: Capsule())
+                }
+            }
+            .frame(maxWidth: .infinity).padding(.top, 60)
+            .buttonStyle(PlayerPressStyle(haptic: true))
+        } else if !loading.isEmpty {
+            ProgressView().frame(maxWidth: .infinity, minHeight: 120)
+        } else if let catalogError {
+            VStack(spacing: 10) {
+                Text(catalogError).font(.subheadline).foregroundStyle(Color.muted)
+                Button("重试", action: submit).frame(minHeight: 44)
+            }.frame(maxWidth: .infinity).padding(.top, 54)
+        } else if entries.isEmpty {
+            empty("没有匹配的\(selection.scope.rawValue)", hint: "换个关键词试试。")
+        } else {
+            ForEach(entries) { entry in
+                Button {
+                    store.changeHistory { $0.record(term) }
+                    store.path.append(.catalog(entry))
+                } label: { RemoteCatalogRow(entry: entry) }
+                .buttonStyle(PlayerPressStyle(pressedScale: 0.96))
             }
         }
     }
 
-    private func chip(_ value: SearchScope, title: String) -> some View {
-        let selected = scope == value
-        return Button { select(value) } label: {
-            Text(title).font(.subheadline.weight(selected ? .semibold : .regular))
-            .foregroundStyle(selected ? Color.black : .white.opacity(0.8))
-            .padding(.horizontal, 15)
-            .frame(minHeight: 34)
-            .background(selected ? Color.paper : .charcoal, in: Capsule())
-            .overlay(alignment: .trailing) {
-                if case .line(let id) = value, loading.contains(id) {
-                    Circle().fill(selected ? Color.black : .paper)
-                        .frame(width: 4, height: 4).padding(.trailing, 6)
-                }
+    private func loadCatalog(_ search: SearchRequest) async {
+        guard let source = search.targets.first else { return }
+        loading = [source]
+        catalogError = nil
+        do {
+            let results: [CatalogEntry]
+            switch search.category {
+            case .playlists:
+                results = try await CatalogSearch.searchPlaylists(search.term, source: source).map(CatalogEntry.playlist)
+            case .albums:
+                results = try await CatalogSearch.searchAlbums(search.term, source: source).map(CatalogEntry.album)
+            case .artists:
+                results = try await CatalogSearch.searchArtists(search.term, source: source).map(CatalogEntry.artist)
+            case .songs: return
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            guard !Task.isCancelled, request == search else { return }
+            entries = results
+        } catch {
+            guard !Task.isCancelled, request == search else { return }
+            catalogError = (error as? CatalogSearch.Failure)?.localizedDescription ?? "暂时无法连接音源，请稍后再试。"
         }
-        .id(value)
-        .buttonStyle(PlayerPressStyle())
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        loading = []
     }
 
     private var welcome: some View {
@@ -522,7 +650,7 @@ struct SearchView: View {
                 .frame(minHeight: 72)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.97))
+            .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.96, medium: true))
             .accessibilityHint("播放这首歌")
             DownloadButton(track: track, matches: matches)
             Button {
@@ -534,7 +662,7 @@ struct SearchView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(PlayerPressStyle(haptic: true))
+            .buttonStyle(PlayerPressStyle(haptic: true, medium: true))
             .accessibilityLabel((favorite ? "取消收藏 " : "收藏 ") + track.title)
         }
         .padding(.vertical, 4)
@@ -542,6 +670,9 @@ struct SearchView: View {
     }
 
     private func enter(_ value: String) {
+        selection.expanded = false
+        entries = []
+        catalogError = nil
         let previous = term
         input = value
         guard previous != term else { return }
@@ -562,16 +693,19 @@ struct SearchView: View {
         }
     }
 
-    private func select(_ value: SearchScope) {
-        guard scope != value else { return }
+    private func select(_ value: SearchLine) {
+        withAnimation(reduceMotion ? nil : MusicStyle.spring) { selection.select(value) }
         resetChecks()
-        scope = value
+        entries = []
+        catalogError = nil
+        pages.removeAll()
         loading.removeAll()
         // Changing the filter while composing a term is not a submission.
         if !term.isEmpty && action != .typing { action = .submit(UUID()) }
     }
 
     private func settings() {
+        collapse()
         resetChecks()
         editing = false
         store.path.append(.sources)
@@ -589,6 +723,7 @@ struct SearchView: View {
         loading.removeAll()
         guard search.action != .typing, !search.action.stopped, !search.term.isEmpty,
               search.term.utf8.count <= 512 else { return }
+        if search.category != .songs { await loadCatalog(search); return }
         var work = [String: Int]()
         for id in search.targets {
             if case .next(let page, _) = search.action, search.scope == .line(id) {
@@ -639,10 +774,6 @@ struct SearchView: View {
     }
 }
 
-private enum SearchScope: Hashable, Sendable {
-    case all, line(String)
-}
-
 private enum SearchAction: Equatable, Sendable {
     case typing, submit(UUID), next(Int, UUID), stop(Int?)
     var stopped: Bool {
@@ -653,20 +784,21 @@ private enum SearchAction: Equatable, Sendable {
 
 private struct SearchLocation: Hashable {
     let term: String
-    let scope: SearchScope
+    let scope: SearchLine
+    let category: SearchScope
 }
 
 private struct SearchRequest: Equatable, Sendable {
     let term: String
-    let scope: SearchScope
+    let scope: SearchLine
+    let category: SearchScope
     let enabled: [String]
     let action: SearchAction
 
     var targets: [String] {
-        switch scope {
-        case .all: return enabled
-        case .line(let id): return enabled.contains(id) ? [id] : []
-        }
+        var selection = CatalogSelection(scope: category)
+        selection.select(scope)
+        return selection.targets(in: enabled)
     }
 }
 
@@ -702,7 +834,7 @@ private struct SearchPage {
     }
 }
 
-private struct SearchCover: View {
+struct SearchCover: View {
     let track: Track
     let remote: String?
 

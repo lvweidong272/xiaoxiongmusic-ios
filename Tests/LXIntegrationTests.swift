@@ -313,6 +313,82 @@ final class LXIntegrationTests: XCTestCase {
         XCTAssertTrue(LXTransport.publicAddress([8, 8, 8, 8]))
     }
 
+    @MainActor
+    func testCatalogDeclarationsAndHiResScriptQuality() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: Self.transport)
+        let script = #"""
+            /** @name Catalog fixture */
+            const { send, on, EVENT_NAMES } = globalThis.lx;
+            const sources = {};
+            for (const key of ['qs', 'kw', 'kg', 'tx', 'wy']) {
+                sources[key] = {type:'music', actions:['musicUrl'],
+                    qualities:['128k','320k','flac','flac24bit']};
+            }
+            on(EVENT_NAMES.request, async ({info}) => {
+                if (info.type !== 'flac24bit') throw Error('tier');
+                return 'https://audio.example.test/song.flac';
+            });
+            send(EVENT_NAMES.inited, {sources});
+            """#
+        try await source.install(script)
+        var definition = try LXDefinition(script: script)
+        definition.sources = source.sources
+        for (id, key) in [("qs","item_id"), ("kw","rid"), ("kg","hash"), ("tx","songmid"), ("wy","id")] {
+            var item = track
+            item.online = OnlineSong(source: id, songID: "42")
+            for tier in [SoundQuality.standard, .exhigh, .lossless, .hires] {
+                let request = try definition.request(for: item, quality: tier.lx)
+                let info = try XCTUnwrap(request["info"] as? [String: Any])
+                let metadata = try XCTUnwrap(info["musicInfo"] as? [String: Any])
+                XCTAssertEqual(metadata[key] as? String, "42")
+                XCTAssertEqual(info["type"] as? String, tier.lx)
+            }
+        }
+        var settings = SourceConfig()
+        settings.lines = settings.lines.filter { $0.id == "tx" }
+        var tx = track
+        tx.online = OnlineSong(source: "tx", songID: "42")
+        let audio = try await PlaybackResolver.find(tx, config: settings, lx: source, constrained: false,
+            offline: false, downloadQuality: .hires, verify: { $0 })
+        XCTAssertEqual(audio.quality, "hires")
+    }
+
+    @MainActor
+    func testPublicCatalogFallbackPreservesGuestsAndEdition() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = LXSource(directory: dir)
+        var other = track
+        other.online = OnlineSong(source: "wy", songID: "123")
+        other.artist = "乙、甲"
+        other.title = "春风 (Live)"
+        var config = SourceConfig()
+        config.cacheMB = 0
+        for id in ["kw", "kg", "qs", "tx"] {
+            var item = track
+            item.title = "春风（现场版）（feat. 乙）"
+            item.artist = "甲"
+            item.online = OnlineSong(source: id, songID: "4")
+            let audio = try await PlaybackResolver.find(item, config: config, lx: source, constrained: false,
+                offline: false, pool: [other], limitLookup: true, cloud: { key, _ in
+                    XCTAssertEqual(key, "123")
+                    return .available(URL(string: "https://audio.example.test/song.mp3")!, .exhigh)
+                }, verify: { $0 })
+            XCTAssertEqual(audio.source, "wy")
+            item.duration += 8
+            do {
+                _ = try await PlaybackResolver.find(item, config: config, lx: source, constrained: false,
+                    offline: false, pool: [other], limitLookup: true, cloud: { _, _ in
+                        XCTFail("Duration mismatch reached audio lookup")
+                        return .unknown
+                    })
+                XCTFail("Unrelated recording matched")
+            } catch PlaybackResolver.Failure.access {}
+        }
+    }
+
     func testRejectsInvalidScriptsAndBuildsPlatformMetadata() throws {
         XCTAssertThrowsError(try LXDefinition(script: "/* no name */"))
         XCTAssertThrowsError(try LXDefinition(script: "/** @name large */" + String(repeating: " ", count: 1_048_576)))

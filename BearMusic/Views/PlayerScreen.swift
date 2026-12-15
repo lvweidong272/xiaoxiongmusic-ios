@@ -91,8 +91,8 @@ struct PlayerScreen: View {
             if id != previousSelection { previousSelection = nil }
         }
         .onDisappear { localNote = nil }
-        .sensoryFeedback(.selection, trigger: feedback)
-        .sensoryFeedback(.impact(weight: .light), trigger: favoritePulse)
+        .sensoryFeedback(.impact(weight: .medium), trigger: feedback)
+        .sensoryFeedback(.impact(weight: .medium), trigger: favoritePulse)
         .task(id: noteID) {
             guard localNote != nil else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -364,7 +364,7 @@ struct PlayerScreen: View {
                 showNote(store.library.queue.mode.label)
             } label: {
                 Image(systemName: store.library.queue.mode.symbol).frame(width: 44, height: 44)
-            }.accessibilityLabel(store.library.queue.mode.label)
+            }.buttonStyle(PlayerPressStyle(haptic: true)).accessibilityLabel(store.library.queue.mode.label)
             Spacer(minLength: 0)
             Button { store.path.append(.queue) } label: {
                 Image(systemName: "music.note.list").frame(width: 44, height: 44)
@@ -446,8 +446,9 @@ struct PlayerScreen: View {
                             .contentTransition(.opacity)
                     }
                 }.frame(width: compact ? 55 : 64, height: compact ? 55 : 64)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.19), value: player.wantsPlayback)
-            }.accessibilityLabel(busy ? "停止载入" : track == nil ? "搜索音乐" : player.wantsPlayback ? "暂停" : "播放")
+                    .animation(reduceMotion ? nil : MusicStyle.spring, value: player.wantsPlayback)
+            }.buttonStyle(PlayerPressStyle(pressedScale: 0.93))
+            .accessibilityLabel(busy ? "停止载入" : track == nil ? "搜索音乐" : player.wantsPlayback ? "暂停" : "播放")
             Spacer()
             Button { changeSong(.next) } label: {
                 Image(systemName: "forward.end.fill").frame(width: 46, height: 48)
@@ -506,7 +507,7 @@ struct PlayerScreen: View {
 
     private func toggleLyrics() {
         feedback &+= 1
-        withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.9)) {
+        withAnimation(reduceMotion ? nil : MusicStyle.spring) {
             showingLyrics.toggle()
         }
     }

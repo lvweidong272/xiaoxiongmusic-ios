@@ -96,6 +96,12 @@ struct LXDefinition: Codable {
                 for name in names { song[name] = value }
             }
         }
+        if online.source == "qs" {
+            song["item_id"] = id
+            song["itemId"] = id
+            song["track_id"] = extra["trackID"] ?? id
+            song["trackId"] = extra["trackID"] ?? id
+        }
         if online.source == "kg" { song["hash"] = extra["hash"] ?? id }
         if online.source == "mg" { song["copyrightId"] = extra["copyrightID"] ?? id }
         var info: [String: Any] = ["musicInfo": song]

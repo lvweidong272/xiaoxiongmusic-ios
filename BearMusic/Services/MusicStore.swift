@@ -33,6 +33,7 @@ final class MusicStore: ObservableObject {
     @Published private(set) var playbackLabel = ""
     @Published private(set) var switchingQuality = false
     @Published private(set) var playbackError: String?
+    @Published var sourceGuide: String?
     @Published private(set) var artworkRevision = 0
     @Published private(set) var radioMode: RadioMode?
     @Published private(set) var radioMood: String?
@@ -115,6 +116,10 @@ final class MusicStore: ObservableObject {
             guard let self, self.player.isPlaying else { return }
             self.savePosition()
         }.store(in: &observers)
+        downloads.freshAudio = { [weak self] track, quality in
+            guard let self else { throw CancellationError() }
+            return try await self.audioForDownload(track, quality: quality, forceRefresh: true)
+        }
         downloads.$items.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             guard let self else { return }
             self.invalidatePreload()
@@ -158,9 +163,10 @@ final class MusicStore: ObservableObject {
     func download(_ track: Track, quality: SoundQuality, matches: [Track] = [], forceRefresh: Bool = false) {
         let song = saved(track) ?? track
         if let current = library.current, sameSong(song, current) { cachingTask?.cancel() }
+        let refresh = forceRefresh || downloads.job(for: song) != nil
         downloads.start(song, quality: quality) { [weak self] track in
             guard let self else { throw CancellationError() }
-            return try await self.audioForDownload(track, quality: quality, matches: matches, forceRefresh: forceRefresh)
+            return try await self.audioForDownload(track, quality: quality, matches: matches, forceRefresh: refresh)
         }
     }
 
@@ -218,6 +224,32 @@ final class MusicStore: ObservableObject {
         return ordered
     }
 
+    func playCatalog(_ track: Track, in tracks: [Track]) {
+        let queue = collect(tracks)
+        guard let item = saved(track), !queue.isEmpty else { message = "无法加入播放队列。"; return }
+        catalogMatches = Array(tracks.prefix(120))
+        play(item, in: queue)
+    }
+
+    func saveCatalogPlaylist(_ name: String, tracks: [Track]) -> Bool {
+        guard canWrite else { message = "曲库暂时不可写。"; return false }
+        let original = library
+        let ordered = collect(tracks)
+        guard library.savePlaylist(name, tracks: ordered) else {
+            library = original
+            message = "已有同名歌单，或没有可收藏的歌曲。"
+            return false
+        }
+        do {
+            try LibraryFiles.save(library)
+            return true
+        } catch {
+            library = original
+            message = "未能保存歌单，请检查可用存储空间。"
+            return false
+        }
+    }
+
     func playOnline(_ track: Track, in tracks: [Track], verifiedKeys: Set<String> = [], matches: [Track] = []) {
         // A "verified only" queue can hide the other provider's identifier.
         // Keep the matching catalog for a later quality change, retry or preload.
@@ -261,7 +293,7 @@ final class MusicStore: ObservableObject {
             updatePreload()
             savePosition()
         } else {
-            activate()
+            activate(userSelected: true)
         }
     }
 
@@ -274,7 +306,7 @@ final class MusicStore: ObservableObject {
             playbackError = nil
             playbackLabel = ""
         } else if player.current == nil || playbackError != nil || deferredQualitySwitch {
-            activate()
+            activate(userSelected: true)
         } else {
             if !player.wantsPlayback && adoptDownload(autoplay: true) { return }
             player.toggle()
@@ -285,12 +317,12 @@ final class MusicStore: ObservableObject {
         cancelStation()
         recordExit(completed: false)
         library.previous()
-        activate()
+        activate(userSelected: true)
     }
 
     func retryPlayback() {
         savePosition()
-        activate()
+        activate(userSelected: true)
     }
 
     private func upcoming(automatic: Bool = true) -> Track? {
@@ -314,7 +346,7 @@ final class MusicStore: ObservableObject {
         } else {
             library.advance(automatic: automatic)
         }
-        activate()
+        activate(userSelected: !automatic)
     }
 
     func cycleMode() {
@@ -369,7 +401,8 @@ final class MusicStore: ObservableObject {
         if library.current?.id == item.id { repair(item) }
     }
 
-    private func activate(autoplay: Bool = true, recovering: Bool = false) {
+    private func activate(autoplay: Bool = true, recovering: Bool = false, userSelected: Bool = false) {
+        if !recovering { sourceGuide = nil }
         resolveTask?.cancel()
         switchingQuality = false
         cachingTask?.cancel()
@@ -436,6 +469,9 @@ final class MusicStore: ObservableObject {
                     self.begin(selected, audio: audio)
                 } catch {
                     guard !Task.isCancelled, self.library.current?.id == track.id else { return }
+                    if userSelected, case PlaybackResolver.Failure.access = error, let song = track.online {
+                        self.sourceGuide = self.settings.catalogGuidance(for: song, scripts: Set(self.lx.sources.keys))
+                    }
                     self.unavailable(track, reason: error.localizedDescription)
                 }
             }

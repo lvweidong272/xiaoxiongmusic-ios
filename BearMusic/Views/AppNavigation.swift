@@ -4,6 +4,7 @@ enum LyricEntry: Hashable { case search, simplified, paste }
 
 enum AppRoute: Hashable {
     case radio, search(String), library, queue, sources, downloads
+    case catalog(CatalogEntry)
     case section(LibrarySection), songInfo(UUID), lyrics(UUID, LyricEntry = .search)
 
     #if DEBUG && targetEnvironment(simulator)
@@ -37,7 +38,7 @@ enum MusicStyle {
     static var divider: some View { Color.white.opacity(0.08).frame(height: 0.5) }
     static let label = Font.system(.subheadline, weight: .semibold)
     static let digits = Font.caption.monospacedDigit()
-    static let spring = Animation.interpolatingSpring(mass: 1, stiffness: 245, damping: 27)
+    static let spring = Animation.spring(response: PlayerMotion.response, dampingFraction: PlayerMotion.damping)
 }
 
 extension View {
@@ -59,6 +60,7 @@ private struct MiniPlayer: View {
     @ObservedObject var player: PlayerEngine
     @GestureState(resetTransaction: Transaction(animation: MusicStyle.spring)) private var offset: CGFloat = 0
     @State private var feedback = 0
+    @State private var visible = false
 
     var body: some View {
         if let track = store.library.current {
@@ -78,7 +80,11 @@ private struct MiniPlayer: View {
             .padding(.horizontal, 12)
             .padding(.top, 20)
             .padding(.bottom, 6)
-            .sensoryFeedback(.selection, trigger: feedback)
+            .scaleEffect(reduceMotion || visible ? 1 : 0.94)
+            .offset(y: reduceMotion || visible ? 0 : 14)
+            .onAppear { withAnimation(reduceMotion ? nil : MusicStyle.spring) { visible = true } }
+            .onDisappear { visible = false }
+            .sensoryFeedback(.impact(weight: .medium), trigger: feedback)
         }
     }
 
@@ -97,9 +103,9 @@ private struct MiniPlayer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .id(track.id)
-        .transition(.opacity)
+        .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
         .offset(x: reduceMotion ? 0 : offset)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: track.id)
+        .animation(reduceMotion ? nil : MusicStyle.spring, value: track.id)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 10)
@@ -150,7 +156,6 @@ private struct MiniPlayer: View {
 
     private var queueButton: some View {
         Button {
-            feedback &+= 1
             if store.path.last == .queue { store.path.removeLast() }
             else { store.path.append(.queue) }
         } label: {
@@ -160,7 +165,7 @@ private struct MiniPlayer: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PlayerPressStyle())
+        .buttonStyle(PlayerPressStyle(haptic: true))
         .accessibilityLabel(store.path.last == .queue ? "收起播放队列" : "播放队列")
     }
 
@@ -187,7 +192,7 @@ private struct MiniPlayer: View {
     }
 
     private func expand() {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+        withAnimation(reduceMotion ? nil : MusicStyle.spring) {
             store.path.removeAll()
         }
     }
@@ -197,10 +202,13 @@ private struct MiniPlayer: View {
 /// several pages. A track selection can return to the player in one operation.
 struct AppNavigation: View {
     @EnvironmentObject private var store: MusicStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack(path: $store.path) {
             PlayerScreen(player: store.player)
+                .scaleEffect(reduceMotion || store.path.isEmpty ? 1 : 0.95, anchor: .bottom)
+                .animation(reduceMotion ? nil : MusicStyle.spring, value: store.path.isEmpty)
                 .navigationTitle("正在播放")
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationDestination(for: AppRoute.self) { route in
@@ -216,6 +224,19 @@ struct AppNavigation: View {
                 }
         }
         .environmentObject(store.downloads)
+        .modifier(DownloadFeedback(downloads: store.downloads))
+        .alert("未找到可播放的版本", isPresented: Binding(
+            get: { store.sourceGuide != nil },
+            set: { if !$0 { store.sourceGuide = nil } }
+        )) {
+            Button("音源与播放") {
+                store.sourceGuide = nil
+                if store.path.last != .sources { store.path.append(.sources) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(store.sourceGuide ?? "")
+        }
         .toolbarBackground(.hidden, for: .navigationBar)
     }
 
@@ -228,6 +249,7 @@ struct AppNavigation: View {
         case .queue: LibraryView(page: .queue, player: store.player)
         case .section(let section): LibraryView(section: section, player: store.player)
         case .downloads: DownloadsView()
+        case .catalog(let entry): RemoteCatalogView(entry: entry)
         case .songInfo(let id), .lyrics(let id, _):
             if let track = store.library.track(id) {
                 if case .lyrics(_, let entry) = route { LyricSearchView(track: track, entry: entry) }

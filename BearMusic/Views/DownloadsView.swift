@@ -2,6 +2,25 @@ import CoreTransferable
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct DownloadFeedback: ViewModifier {
+    let downloads: DownloadStore
+    @State private var started = 0
+    @State private var completed = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(downloads.$jobs) { jobs in
+                if let first = jobs.first, first.phase == .resolving, !first.refreshed,
+                   !downloads.jobs.contains(where: { $0.token == first.token }) { started &+= 1 }
+            }
+            .onReceive(downloads.$items) { items in
+                if items.count > downloads.items.count { completed &+= 1 }
+            }
+            .sensoryFeedback(.impact(weight: .medium), trigger: started)
+            .sensoryFeedback(.success, trigger: completed)
+    }
+}
+
 struct DownloadButton: View {
     let track: Track
     var matches: [Track] = []
@@ -45,8 +64,13 @@ struct DownloadButton: View {
                     } message: {
                         Text(error)
                     }
+                } else if job.phase == .paused {
+                    Button { start(job.track, quality: job.requested) } label: {
+                        Image(systemName: "arrow.down.to.line").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("继续下载")
                 } else {
-                    Button { downloads.cancel(job.id) } label: {
+                    Button { store.path.append(.downloads) } label: {
                         ZStack {
                             Circle().stroke(.white.opacity(0.2), lineWidth: 2)
                             if let fraction = job.fraction {
@@ -57,13 +81,13 @@ struct DownloadButton: View {
                             } else {
                                 ProgressView().controlSize(.small)
                             }
-                            Image(systemName: "stop.fill").font(.system(size: 8))
+                            Image(systemName: "arrow.down").font(.system(size: 10))
                         }
                         .frame(width: 25, height: 25)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("取消下载")
+                    .accessibilityLabel("管理下载")
                     .accessibilityValue(job.fraction.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "正在下载")
                 }
             } else {
@@ -179,7 +203,7 @@ struct DownloadsView: View {
                 Spacer()
                 Text(size(downloads.bytesUsed)).font(.title3.monospacedDigit().weight(.medium))
             }
-            Text("清理播放缓存会保留这些歌曲。下载时请保持应用在前台，完成后可从歌曲右侧分享或存入文件。")
+            Text("支持后台下载。音源支持断点续传时，暂停后可接着下载。清理播放缓存不会移除已下载的歌曲。")
                 .font(.footnote).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -194,36 +218,62 @@ struct DownloadsView: View {
                     .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 5) {
                     Text(job.track.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                    if job.error == nil {
-                        Text("\(job.requested.name) · \(progressLabel(job))").font(MusicStyle.digits).foregroundStyle(.secondary)
-                    } else {
-                        Text("下载未完成").font(.caption).foregroundStyle(Color.paper)
-                    }
+                    Text(jobStatus(job)).font(.caption).foregroundStyle(Color.muted)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if job.error != nil {
-                    Button("重试") {
-                        store.download(job.track, quality: job.requested, forceRefresh: true)
-                    }.font(.subheadline.weight(.medium))
-                }
-                Button { downloads.cancel(job.id) } label: {
-                    Image(systemName: "xmark.circle.fill").font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 44)
-                }
-                .accessibilityLabel(job.error == nil ? "取消下载" : "移除任务")
+                taskControls(job)
             }
             if let error = job.error {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
+            }
+            if job.bytes > 0 || job.active {
                 ProgressView(value: job.fraction).progressViewStyle(.linear)
                     .tint(.paper)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: job.fraction)
             }
+            if job.hasResumeData && !job.active {
+                Text("已保存断点，继续时优先续传").font(.caption).foregroundStyle(Color.muted)
+            }
         }
         .padding(14)
         .charcoalCard()
+        .animation(reduceMotion ? nil : MusicStyle.spring, value: job.phase)
+    }
+
+    private func jobStatus(_ job: DownloadStore.Job) -> String {
+        let label: String
+        switch job.phase {
+        case .paused: label = "已暂停"
+        case .pausing: label = "正在暂停"
+        case .failed: label = "下载未完成"
+        case .checking: label = "正在校验"
+        case .transferring, .resolving:
+            label = job.resuming ? "正在续传" : job.requested.name
+        }
+        if job.bytes == 0 && (!job.active || job.phase == .checking) { return label }
+        return label + " · " + progressLabel(job)
+    }
+
+    private func taskControls(_ job: DownloadStore.Job) -> some View {
+        HStack(spacing: 0) {
+            if job.phase != .checking && job.phase != .pausing {
+                Button {
+                    if job.active { downloads.pause(job.id) }
+                    else { store.download(job.track, quality: job.requested, forceRefresh: true) }
+                } label: {
+                    Text(job.active ? "暂停" : job.error == nil ? "继续" : "重试")
+                        .font(MusicStyle.label).frame(minWidth: 46, minHeight: 44)
+                        .contentShape(Rectangle())
+                }.fixedSize()
+            }
+            Button { downloads.cancel(job.id) } label: {
+                Image(systemName: "xmark").font(.subheadline)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("取消下载")
+        }
         .buttonStyle(PlayerPressStyle(haptic: true))
     }
 

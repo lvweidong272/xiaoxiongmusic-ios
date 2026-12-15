@@ -7,6 +7,7 @@ actor CatalogRequests {
         let data: Data
         let tracks: [Track]
         let cursor: String
+        var cacheMetadata = false
     }
     private struct Entry {
         let page: Page
@@ -50,7 +51,7 @@ actor CatalogRequests {
                     guard !limited(source) else { throw CatalogSearch.Failure.rateLimited }
                     let page = try await loader()
                     try Task.checkCancellation()
-                    if !page.tracks.isEmpty && page.data.count <= 1_048_576 {
+                    if (page.cacheMetadata || !page.tracks.isEmpty) && page.data.count <= 1_048_576 {
                         cache = cache.filter { $0.value.expires > .now }
                         if cache.count >= 24, let oldest = cache.min(by: { $0.value.expires < $1.value.expires }) {
                             cache[oldest.key] = nil

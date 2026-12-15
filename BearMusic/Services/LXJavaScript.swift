@@ -117,9 +117,10 @@ enum LXJavaScript {
                         if (typeof handler !== 'function') return finish({ kind: 'incompatible' });
                         const sources = {};
                         for (const [key, source] of Object.entries(data?.sources || {})) {
+                            const levels = source?.qualitys ?? source?.qualities;
                             if (source?.type !== 'music' || !Array.isArray(source.actions) ||
-                                !source.actions.includes('musicUrl') || !Array.isArray(source.qualitys)) continue;
-                            sources[key] = source.qualitys.filter(q => typeof q === 'string');
+                                !source.actions.includes('musicUrl') || !Array.isArray(levels)) continue;
+                            sources[key] = levels.filter(q => typeof q === 'string');
                         }
                         if (!action) return finish({ kind: 'ready', sources });
                         if (!sources[action.source]) return finish({ kind: 'incompatible' });
