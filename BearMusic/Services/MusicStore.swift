@@ -22,7 +22,12 @@ final class MusicStore: ObservableObject {
         }
         return ids
     }
-    var downloadedLabel: String? { currentAudio?.downloaded == true ? currentAudio?.label : nil }
+    var qualityBadge: String {
+        guard let track = library.current, track.online != nil else { return "本地" }
+        guard player.current?.id == track.id, playbackError == nil, player.errorMessage == nil,
+              let currentAudio else { return settings.quality.name }
+        return currentAudio.badge(preference: settings.quality)
+    }
     let connection = Connection()
     @Published private(set) var library = MusicLibrary()
     @Published private(set) var lyrics = Lyrics()

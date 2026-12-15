@@ -142,6 +142,124 @@ final class LXIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testChainRetainsNetworkFailureAfterBadAudioAndPlaceholderLyrics() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.test") }, send: { request in
+            if request.url?.lastPathComponent == "lyric" { throw URLError(.dnsLookupFailed) }
+            throw URLError(.timedOut)
+        })
+        let source = LXSource(directory: folder, transport: transport)
+        try await source.install(#"""
+        /** @name 不可达 */
+        lx.on('request', ({action}) => new Promise((resolve, reject) =>
+            lx.request('https://api.example.test/' + action, () => reject(Error('offline')))));
+        lx.send('inited',{sources:{kw:{type:'music',actions:['musicUrl','lyric'],qualitys:['320k']}}});
+        """#)
+        try await source.install(#"""
+        /** @name 无有效结果 */
+        lx.on('request', ({action}) => action === 'lyric' ? '[00:00]暂无歌词' : 'https://audio.example.test/unusable');
+        lx.send('inited',{sources:{kw:{type:'music',actions:['musicUrl','lyric'],qualitys:['320k']}}});
+        """#)
+        var config = SourceConfig()
+        config.lines = config.lines.filter { $0.id == "kw" }
+        config.cacheMB = 0
+        var item = track
+        item.online?.url = nil
+        var checked = [String]()
+        do {
+            _ = try await PlaybackResolver.find(item, config: config, lx: source, constrained: false,
+                                                offline: false, verify: { url in
+                checked.append(url.lastPathComponent)
+                return nil
+            })
+            XCTFail("All scripts failed")
+        } catch LXError.timeout {}
+        XCTAssertEqual(checked, ["unusable"])
+        do {
+            _ = try await source.lyrics(item)
+            XCTFail("Placeholder lyrics are not a successful fallback")
+        } catch LXError.dns {}
+        XCTAssertEqual(LXError.failed.retaining(URLError(.notConnectedToInternet)), .network)
+        XCTAssertEqual(LXError.incompatible.retaining(LXError.unavailableLyrics), .incompatible)
+        XCTAssertEqual(LXError.unavailableLyrics.retaining(LXError.failed), .failed)
+    }
+
+    @MainActor
+    func testScriptChainHonorsOneAbsoluteDeadline() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: Self.transport)
+        for name in ["甲", "乙", "丙"] {
+            let script = """
+            /** @name \(name) */
+            lx.on('request', () => new Promise(() => {}));
+            lx.send('inited',{sources:{kw:{type:'music',actions:['musicUrl'],qualitys:['320k']}}});
+            """
+            try await source.install(script)
+        }
+        let start = ContinuousClock.now
+        do {
+            _ = try await source.resolveVerified(track, qualities: ["320k"],
+                deadline: start.advanced(by: .milliseconds(400)), verify: { _ in
+                    XCTFail("A stalled worker has no audio to probe")
+                    return nil
+                })
+            XCTFail("Expected a shared timeout")
+        } catch LXError.timeout {}
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+    }
+
+    @MainActor
+    func testRestoringOneBadManifestEntryPreservesValidNeighborsAndSubscription() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("source.json")
+        func entry(_ name: String) throws -> LXScript {
+            var definition = try LXDefinition(script: "/** @name \(name) */")
+            definition.sources = ["kw": ["320k"]]
+            return LXScript(definition, sourceURL: nil)
+        }
+        let first = try entry("甲")
+        var last = try entry("丙")
+        last.enabled = false
+        let subscription = "https://api.example.test/list.json"
+        let manifest = LXManifest(scripts: [first, try entry("乙"), last], subscription: subscription)
+        let data = try JSONEncoder().encode(manifest)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rows = try XCTUnwrap(object["scripts"] as? [[String: Any]])
+        var wrongHash = rows[1]
+        wrongHash["sha256"] = "corrupt"
+        for bad in [wrongHash, ["id": 42], rows[0]] {
+            object["scripts"] = [rows[0], bad, rows[2]]
+            let damaged = try JSONSerialization.data(withJSONObject: object)
+            try damaged.write(to: file)
+            let restored = LXSource(directory: folder, transport: Self.transport)
+            XCTAssertEqual(restored.scripts.map(\.id), [first.id, last.id])
+            XCTAssertEqual(restored.scripts.map(\.enabled), [true, false])
+            XCTAssertEqual(restored.manifest.subscription, subscription)
+            XCTAssertEqual(try Data(contentsOf: file), damaged)
+            try restored.edit(last.id, enabled: true)
+            let saved = LXSource(directory: folder, transport: Self.transport)
+            XCTAssertEqual(saved.scripts.map(\.id), [first.id, last.id])
+            XCTAssertEqual(saved.scripts.map(\.enabled), [true, true])
+        }
+    }
+
+    func testBadgeUsesResolvedTierIncludingFallbackAndDownload() async throws {
+        let url = try XCTUnwrap(URL(string: "https://audio.example.test/test"))
+        func badge(_ quality: String, cached: Bool = false, downloaded: Bool = false) -> String {
+            ResolvedAudio(url: url, quality: quality, source: "kw", cached: cached, downloaded: downloaded)
+                .badge(preference: .lossless)
+        }
+        XCTAssertEqual(badge("exhigh"), "高品质")
+        XCTAssertEqual(badge("standard", cached: true), "标准")
+        XCTAssertEqual(badge("lossless", cached: true, downloaded: true), "本地·无损")
+        XCTAssertEqual(badge("native"), "无损")
+    }
+
+    @MainActor
     func testWorkerAESAndAliases() async throws {
         let check = #"""
         if (window !== self || global !== self || self.fetch || self.XMLHttpRequest || self.document ||

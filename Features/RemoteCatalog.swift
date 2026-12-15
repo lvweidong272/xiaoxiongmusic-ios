@@ -110,12 +110,18 @@ extension CatalogSearch {
         return number
     }
 
-    private static func catalog(_ request: URLRequest, loader: CatalogLoader?) async throws -> Object {
+    private static func catalog(_ request: URLRequest, loader: CatalogLoader?,
+                                suggestionPool: CatalogRequests? = nil) async throws -> Object {
         guard let url = request.url, url.scheme == "https", url.host == "music.163.com",
               url.user == nil, url.password == nil, url.port == nil else { throw Failure.invalidQuery }
         try Task.checkCancellation()
-        if let loader { return try decodeRoot(await loader(request)) }
-        let page = try await requests.load(url, source: "wy") {
+        if let loader, suggestionPool == nil { return try decodeRoot(await loader(request)) }
+        let fetch: @Sendable () async throws -> CatalogRequests.Page = {
+            if let loader {
+                let data = try await loader(request)
+                _ = try decodeRoot(data)
+                return CatalogRequests.Page(data: data, tracks: [], cursor: "")
+            }
             let (data, response) = try await session.data(for: request, delegate: CatalogRedirectPolicy())
             guard let http = response as? HTTPURLResponse, http.url == url else { throw Failure.unavailable }
             if [405, 429].contains(http.statusCode) { throw Failure.rateLimited }
@@ -123,6 +129,11 @@ extension CatalogSearch {
             _ = try decodeRoot(data)
             return CatalogRequests.Page(data: data, tracks: [], cursor: "", cacheMetadata: true)
         }
+        if let suggestionPool {
+            guard let page = try await suggestionPool.suggestIfIdle(source: "wy", loader: fetch) else { return [:] }
+            return try decodeRoot(page.data)
+        }
+        let page = try await requests.load(url, source: "wy", loader: fetch)
         return try decodeRoot(page.data)
     }
 
@@ -135,14 +146,15 @@ extension CatalogSearch {
         return root
     }
 
-    static func suggestions(_ term: String, loader: CatalogLoader? = nil) async throws -> [String] {
+    static func suggestions(_ term: String, using pool: CatalogRequests = CatalogSearch.requests,
+                            loader: CatalogLoader? = nil) async throws -> [String] {
         guard !term.isEmpty, term.utf8.count <= 512,
               var components = URLComponents(string: "https://music.163.com/api/search/suggest/web") else { return [] }
         components.queryItems = [URLQueryItem(name: "s", value: term)]
         guard let url = components.url else { return [] }
         var request = URLRequest(url: url, timeoutInterval: 3)
         request.httpShouldHandleCookies = false
-        let root = try await catalog(request, loader: loader)
+        let root = try await catalog(request, loader: loader, suggestionPool: pool)
         try Task.checkCancellation()
         let result = object(root["result"])
         var terms = [String](), seen = Set<String>()

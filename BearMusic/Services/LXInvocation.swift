@@ -40,6 +40,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
 
     private let timeout: Duration
     private let hostTimeout: Duration
+    private let budgetEnd: ContinuousClock.Instant?
     private let session: LXWebSession
     private let transport: LXTransport
     private let origin = URL(string: "https://lx.bearmusic.invalid/")
@@ -59,9 +60,10 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var phase = "starting"
 
     init(timeout: Duration, transport: LXTransport, session: LXWebSession? = nil,
-         hostTimeout: Duration? = nil,
+         hostTimeout: Duration? = nil, budgetEnd: ContinuousClock.Instant? = nil,
          launch: (@MainActor (WKWebView, URL?) -> Void)? = nil) {
         self.timeout = timeout
+        self.budgetEnd = budgetEnd
         let webSession = session ?? LXWebSession()
         self.session = webSession
         // On an idle device the local document loads in milliseconds. A cold
@@ -100,8 +102,11 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private func armDeadline(_ duration: Duration) {
         timer?.cancel()
         let deadline = ContinuousClock.now.advanced(by: duration)
+        // Host startup, host restart and worker execution share the caller's
+        // absolute budget. Standalone installation keeps its cold-host allowance.
+        let stop = min(deadline, budgetEnd ?? deadline)
         timer = Task { [weak self] in
-            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            do { try await Task.sleep(until: stop, clock: .continuous) } catch { return }
             guard !Task.isCancelled else { return }
             self?.finish(.failure(LXError.timeout))
         }

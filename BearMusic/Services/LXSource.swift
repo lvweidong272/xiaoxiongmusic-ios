@@ -17,6 +17,23 @@ enum LXError: LocalizedError {
         }
     }
 
+    // An empty answer from a later script cannot rule out a usable recording
+    // on an earlier route that we could not reach. Keep the first tie.
+    private var priority: Int {
+        switch self {
+        case .dns, .timeout, .network: return 4
+        case .blocked, .busy: return 3
+        case .unavailableLyrics: return 1
+        case .unavailable, .quality: return 0
+        default: return 2
+        }
+    }
+
+    func retaining(_ error: Error) -> LXError {
+        let next = Self.networkFailure(error) ?? (error as? LXError) ?? .failed
+        return next.priority > priority ? next : self
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidList: return "请检查脚本清单。仅支持公开 HTTPS 脚本链接。"
@@ -182,6 +199,23 @@ struct LXManifest: Codable {
     }
 }
 
+extension LXManifest {
+    // Request a child decoder first so a malformed entry always advances
+    // the array cursor. Preserve the order and switches of surviving scripts.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        var records = try container.nestedUnkeyedContainer(forKey: .scripts)
+        var seen = Set<UUID>()
+        while !records.isAtEnd && scripts.count < Self.limit {
+            let entry = try records.superDecoder()
+            guard let script = try? LXScript(from: entry), script.valid,
+                  seen.insert(script.id).inserted else { continue }
+            scripts.append(script)
+        }
+        subscription = try? container.decode(String.self, forKey: .subscription)
+    }
+}
+
 struct LXReview: Identifiable {
     let script: LXScript
     let previous: LXScript?
@@ -215,9 +249,7 @@ final class LXSource: ObservableObject {
         // Migrate in memory. Persist on the first successful change, without running any code.
         guard let data = try? Data(contentsOf: file), data.count <= LXManifest.limit * 7 * 1_048_576 else { return }
         let decoder = JSONDecoder()
-        if let saved = try? decoder.decode(LXManifest.self, from: data),
-           saved.scripts.count <= LXManifest.limit, Set(saved.scripts.map(\.id)).count == saved.scripts.count,
-           saved.scripts.allSatisfy(\.valid) {
+        if let saved = try? decoder.decode(LXManifest.self, from: data) {
             manifest = saved
         } else if let legacy = try? decoder.decode(LXDefinition.self, from: data) {
             let migrated = LXScript(legacy, sourceURL: nil)
@@ -342,25 +374,32 @@ final class LXSource: ObservableObject {
         try await resolveVerified(track, qualities: [quality], verify: { $0 }).url
     }
 
-    func resolveVerified(_ track: Track, qualities: [String], verify: @MainActor (URL) async -> URL?,
+    func resolveVerified(_ track: Track, qualities: [String],
+                         deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(22)),
+                         verify: @MainActor (URL) async -> URL?,
                          status: (Int) -> Void = { _ in }) async throws -> (url: URL, quality: String, name: String) {
         guard let platform = track.online?.source else { throw LXError.unavailable }
-        var failure: Error = sources[platform] == nil ? LXError.unavailable : LXError.quality
+        var failure: LXError = sources[platform] == nil ? .unavailable : .quality
         let token = generation
         for item in scripts where item.enabled {
             guard let types = item.definition.sources[platform] else { continue }
             for quality in qualities where types.contains(quality) {
+                try Task.checkCancellation()
+                guard .now < deadline else { throw failure.retaining(LXError.timeout) }
                 do {
-                    let output = try await perform(item, track, quality: quality, status: status)
+                    let output = try await perform(item, track, quality: quality, deadline: deadline, status: status)
+                    guard .now < deadline else { throw LXError.timeout }
                     guard case .audio(let url) = output, let actual = await verify(url) else { throw LXError.failed }
                     try Task.checkCancellation()
+                    guard .now < deadline else { throw LXError.timeout }
                     guard token == generation else { throw CancellationError() }
                     return (actual, quality, item.name)
                 } catch {
                     try Task.checkCancellation()
                     guard token == generation, !(error is CancellationError) else { throw CancellationError() }
-                    failure = error
-                    if error as? LXError == .timeout { break }
+                    failure = failure.retaining(error)
+                    guard .now < deadline else { throw failure.retaining(LXError.timeout) }
+                    if LXError.networkFailure(error) == .timeout { break }
                 }
             }
         }
@@ -369,16 +408,19 @@ final class LXSource: ObservableObject {
 
     func lyrics(_ track: Track) async throws -> String {
         guard let platform = track.online?.source else { throw LXError.unavailable }
-        var failure: Error = LXError.unavailable
+        var failure = LXError.unavailable
+        let deadline = ContinuousClock.now.advanced(by: .seconds(22))
         for item in scripts where item.enabled && item.definition.sources[platform] != nil {
+            try Task.checkCancellation()
+            guard .now < deadline else { throw failure.retaining(LXError.timeout) }
             do {
-                let output = try await perform(item, track, quality: nil)
+                let output = try await perform(item, track, quality: nil, deadline: deadline)
                 guard case .lyrics(let text) = output, Lyrics(text).hasSynchronizedText else { throw LXError.unavailableLyrics }
                 return text
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError { throw error }
-                failure = error
+                failure = failure.retaining(error)
             }
         }
         throw failure
@@ -415,14 +457,15 @@ final class LXSource: ObservableObject {
         }
     }
 
-    private func perform(_ item: LXScript, _ track: Track, quality: String?, status: (Int) -> Void = { _ in }) async throws -> LXOutput {
+    private func perform(_ item: LXScript, _ track: Track, quality: String?, deadline: ContinuousClock.Instant,
+                         status: (Int) -> Void = { _ in }) async throws -> LXOutput {
         try Task.checkCancellation()
         let request = try item.definition.request(for: track, quality: quality)
         guard active.count < 4 else { throw LXError.busy }
         let id = UUID()
         let session = sessions[item.id] ?? LXWebSession()
         sessions[item.id] = session
-        let job = LXInvocation(timeout: timeout, transport: transport, session: session)
+        let job = LXInvocation(timeout: timeout, transport: transport, session: session, budgetEnd: deadline)
         active[id] = job
         defer {
             active[id] = nil

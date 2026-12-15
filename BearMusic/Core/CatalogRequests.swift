@@ -14,11 +14,14 @@ actor CatalogRequests {
         let expires: ContinuousClock.Instant
     }
     private struct Pending {
+        let source: String
         let task: Task<Page, Error>
         var waiters: Set<UUID>
     }
     private var cache: [URL: Entry] = [:]
     private var pending: [URL: Pending] = [:]
+    private var suggestions: [String: Task<Page, Error>] = [:]
+    private var suggestionCooldown: [String: ContinuousClock.Instant] = [:]
     private var nextStart: [String: ContinuousClock.Instant] = [:]
     private var cooldown: [String: ContinuousClock.Instant] = [:]
 
@@ -29,11 +32,40 @@ actor CatalogRequests {
 
     func clear() { cache.removeAll() }
 
+    /// An unsubmitted query may use an idle provider, but never reserve a
+    /// search slot. Even a 429 here cools down only the suggestion endpoint.
+    func suggestIfIdle(source: String, loader: @escaping @Sendable () async throws -> Page) async throws -> Page? {
+        try Task.checkCancellation()
+        let now = ContinuousClock.now
+        guard !limited(source), (nextStart[source] ?? now) <= now,
+              (suggestionCooldown[source] ?? now) <= now, suggestions[source] == nil,
+              !pending.values.contains(where: { $0.source == source }) else { return nil }
+        let task = Task(priority: .utility) {
+            try Task.checkCancellation()
+            let result = try await loader()
+            try Task.checkCancellation()
+            return result
+        }
+        suggestions[source] = task
+        defer { suggestions[source] = nil }
+        return try await withTaskCancellationHandler {
+            do {
+                let page = try await task.value
+                try Task.checkCancellation()
+                return page
+            } catch CatalogSearch.Failure.rateLimited {
+                suggestionCooldown[source] = ContinuousClock.now.advanced(by: .seconds(120))
+                return nil
+            }
+        } onCancel: { task.cancel() }
+    }
+
     func load(_ url: URL, source: String, loader: @escaping @Sendable () async throws -> Page) async throws -> Page {
         try Task.checkCancellation()
         let now = ContinuousClock.now
         if let entry = cache[url], entry.expires > now { return entry.page }
         if limited(source) { throw CatalogSearch.Failure.rateLimited }
+        suggestions[source]?.cancel()
         let waiter = UUID()
         let task: Task<Page, Error>
         if var existing = pending[url] {
@@ -64,7 +96,7 @@ actor CatalogRequests {
                     throw CatalogSearch.Failure.rateLimited
                 }
             }
-            pending[url] = Pending(task: task, waiters: [waiter])
+            pending[url] = Pending(source: source, task: task, waiters: [waiter])
         }
         defer { release(url, waiter) }
         return try await withTaskCancellationHandler {

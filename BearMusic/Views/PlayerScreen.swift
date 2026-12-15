@@ -327,7 +327,7 @@ struct PlayerScreen: View {
                         .lineLimit(1).minimumScaleFactor(0.75).contentTransition(.opacity)
                 }
                 .accessibilityHint("查看歌曲资料、歌词与封面")
-                qualityBadge(track)
+                qualityBadge
             }
             Button { search(track.artist) } label: {
                 Text(track.artist.isEmpty ? "未知歌手" : track.artist).lineLimit(1)
@@ -336,7 +336,7 @@ struct PlayerScreen: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func qualityBadge(_ track: Track) -> some View {
+    private var qualityBadge: some View {
         Menu {
             Picker("默认在线音质", selection: Binding(
                 get: { store.settings.quality },
@@ -348,7 +348,7 @@ struct PlayerScreen: View {
             if !store.playbackLabel.isEmpty { Text("当前 · \(store.playbackLabel)") }
             Button("音源与缓存设置") { store.path.append(.sources) }
         } label: {
-            Text(track.online == nil ? "本地" : (store.downloadedLabel ?? store.settings.quality.name).replacingOccurrences(of: " ", with: ""))
+            Text(store.qualityBadge)
                 .font(.system(size: 10.5, weight: .medium))
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .foregroundStyle(.white.opacity(0.76))

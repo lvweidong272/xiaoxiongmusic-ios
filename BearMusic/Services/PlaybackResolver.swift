@@ -12,6 +12,12 @@ struct ResolvedAudio: Sendable {
     // Only an unredirected offer from the built-in cloud catalog is eligible
     // for system-managed redirects. Never infer provenance from a script URL.
     var directCloudOffer = false
+    func badge(preference: SoundQuality) -> String {
+        if downloaded { return label.replacingOccurrences(of: " ", with: "") }
+        guard let actual = SoundQuality(rawValue: quality), actual != .auto else { return preference.name }
+        return actual.name
+    }
+
     var label: String {
         let name = SoundQuality(rawValue: quality)?.name ?? "源端音质"
         if downloaded { return "本地 · \(name)" }
@@ -131,10 +137,11 @@ enum PlaybackResolver {
         // error if every route fails. A DNS failure is not a catalog mismatch.
         var networkIssue: LXError?
         func report(_ error: Error) {
-            if let issue = LXError.networkFailure(error) { networkIssue = issue }
+            if let issue = LXError.networkFailure(error) { networkIssue = networkIssue?.retaining(issue) ?? issue }
             else if case LXError.blocked = error, networkIssue == nil { networkIssue = .blocked }
         }
-        let verifyAudio: Verify = verify ?? { await probe($0, report: report) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(limitLookup ? 9 : 22))
+        let verifyAudio: Verify = verify ?? { await probe($0, deadline: deadline, report: report) }
         let usable: Verify = { url in
             guard !Task.isCancelled, !rejected.contains(url), let target = await verifyAudio(url),
                   !rejected.contains(target) else { return nil }
@@ -165,14 +172,13 @@ enum PlaybackResolver {
             return failed + (line.id == "wy" ? 2 : 3)
         }
         routes.sort { priority($0) < priority($1) }
-        let deadline = Date().addingTimeInterval(limitLookup ? 9 : 22)
         var gatewayError: AudioEndpoint.Failure?
         var restricted = false
         var throttled = false
         var tried = Set<String>()
         for line in routes {
             try Task.checkCancellation()
-            guard Date() < deadline else { break }
+            guard ContinuousClock.now < deadline else { break }
             var matches = [Track]()
             if line.id == original.source { matches.append(track) }
             if line.id == "wy", original.source != "wy", let id = track.alternateCloudID,
@@ -188,7 +194,7 @@ enum PlaybackResolver {
             if matches.isEmpty {
                 if limitLookup && pool.contains(where: { $0.online?.source == line.id }) { continue }
                 for query in SongMatch.queries(for: track).prefix(limitLookup ? 1 : 2) {
-                    guard Date() < deadline else { break }
+                    guard ContinuousClock.now < deadline else { break }
                     do {
                         let result = try await CatalogSearch.search(query, source: line.id)
                         matches = Array(result.lazy.filter { SongMatch.sameRecording(track, $0) }.prefix(2))
@@ -206,7 +212,7 @@ enum PlaybackResolver {
             let options = config.quality.levels(constrained: constrained, supported: line.levels)
             for candidate in matches {
                 try Task.checkCancellation()
-                guard Date() < deadline, let song = candidate.online, tried.insert(song.key).inserted else { continue }
+                guard ContinuousClock.now < deadline, let song = candidate.online, tried.insert(song.key).inserted else { continue }
                 if let item = remembered(song.key) { return item }
                 if let endpoint = config.audioEndpoint, config.endpointSources.contains(line.id), gatewayError != .denied {
                     do {
@@ -227,7 +233,7 @@ enum PlaybackResolver {
                     let supported = line.levels + scriptLevels.map(\.rawValue)
                     let directLevels = config.quality.levels(constrained: constrained, supported: supported)
                     if let result = try await direct(candidate, levels: directLevels, lx: lx, skipStatic: forceRefresh,
-                                                     cloud: lookup, verify: usable, report: report) { return result }
+                                                     deadline: deadline, cloud: lookup, verify: usable, report: report) { return result }
                 } catch Failure.restricted { restricted = true }
             }
         }
@@ -262,17 +268,18 @@ enum PlaybackResolver {
     }
 
     private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource, skipStatic: Bool,
-                               cloud: CloudLookup, verify: Verify, report: (Error) -> Void) async throws -> ResolvedAudio? {
+                               deadline: ContinuousClock.Instant, cloud: CloudLookup, verify: Verify, report: (Error) -> Void) async throws -> ResolvedAudio? {
         guard let song = track.online else { return nil }
         if lx.sources[song.source] != nil {
             do {
-                let hit = try await lx.resolveVerified(track, qualities: levels.map(\.lx), verify: verify)
+                let hit = try await lx.resolveVerified(track, qualities: levels.map(\.lx), deadline: deadline, verify: verify)
                 if let quality = levels.first(where: { $0.lx == hit.quality }) {
                     return ResolvedAudio(url: hit.url, quality: quality.rawValue, source: song.source, cached: false)
                 }
             } catch { try Task.checkCancellation(); report(error) }
         }
         try Task.checkCancellation()
+        guard .now < deadline else { report(LXError.timeout); return nil }
         if !skipStatic, let raw = song.url {
             do {
                 let url = try await LXTransport.live.checkedURL(raw)
@@ -281,6 +288,7 @@ enum PlaybackResolver {
                 }
             } catch { try Task.checkCancellation(); report(error) }
         }
+        guard .now < deadline else { report(LXError.timeout); return nil }
         guard song.source == "wy", CloudAudio.validID(song.songID) else { return nil }
         let standard = !levels.contains(.exhigh)
         let result = await cloud(song.songID, standard)
@@ -310,17 +318,24 @@ enum PlaybackResolver {
 
     /// Read only a few bytes even when the origin ignores Range. A web error
     /// or a premium redirect must not enter the player or the warm queue.
-    static func probe(_ url: URL, redirects: Int = 3, status: (Int) -> Void = { _ in },
+    static func probe(_ url: URL, redirects: Int = 3, deadline: ContinuousClock.Instant? = nil,
+                      status: (Int) -> Void = { _ in },
                       report: (Error) -> Void = { _ in }) async -> URL? {
         guard StreamPolicy.accepts(url), !Task.isCancelled else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 8)
+        var remaining: TimeInterval = 10
+        if let deadline {
+            let budget = ContinuousClock.now.duration(to: deadline)
+            guard budget > .zero else { report(LXError.timeout); return nil }
+            remaining = min(remaining, Double(budget.components.seconds) + Double(budget.components.attoseconds) / 1e18)
+        }
+        var request = URLRequest(url: url, timeoutInterval: min(8, remaining))
         request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
         request.httpShouldHandleCookies = false
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
-        configuration.timeoutIntervalForResource = 10
+        configuration.timeoutIntervalForResource = remaining
         let session = URLSession(configuration: configuration, delegate: LXSessionDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {
@@ -330,7 +345,7 @@ enum PlaybackResolver {
                 guard redirects > 0 else { throw LXError.blocked }
                 let next = try await LXTransport.live.checkedRedirect(response)
                 session.invalidateAndCancel()
-                return await probe(next, redirects: redirects - 1, status: status, report: report)
+                return await probe(next, redirects: redirects - 1, deadline: deadline, status: status, report: report)
             }
             if response.statusCode >= 400 { status(response.statusCode) }
             guard [200, 206].contains(response.statusCode),
