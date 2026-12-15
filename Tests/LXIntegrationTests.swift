@@ -1,6 +1,9 @@
 import Foundation
 import WebKit
 import XCTest
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import BearMusic
 
 final class LXIntegrationTests: XCTestCase {
@@ -70,8 +73,29 @@ final class LXIntegrationTests: XCTestCase {
     @MainActor
     func testStalledEmptyHostRestartsBeforeSendingTheSameQualityRequest() async throws {
         var launches = 0
+        #if canImport(UIKit)
+        weak var lastPage: WKWebView?
+        #endif
         let invocation = LXInvocation(timeout: .seconds(15), transport: Self.transport) { page, origin in
             launches += 1
+            #if canImport(UIKit)
+            XCTAssertNil(lastPage?.superview, "Detach the stalled page before replacing it")
+            lastPage = page
+            let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .filter { $0.activationState == .foregroundActive && $0.session.role == .windowApplication }
+                .compactMap(\.keyWindow)
+            if windows.isEmpty {
+                XCTAssertNil(page.superview)
+            } else {
+                XCTAssertTrue(windows.contains { $0 === page.window })
+                XCTAssertEqual(page.bounds.size, CGSize(width: 1, height: 1))
+                XCTAssertFalse(page.isHidden)
+                XCTAssertGreaterThan(page.alpha, 0)
+                XCTAssertLessThanOrEqual(page.alpha, 0.01)
+                XCTAssertFalse(page.isUserInteractionEnabled)
+                XCTAssertTrue(page.accessibilityElementsHidden)
+            }
+            #endif
             if launches == 2 { page.loadHTMLString(LXJavaScript.html, baseURL: origin) }
         }
         var definition = try LXDefinition(script: Self.sample)
@@ -81,6 +105,9 @@ final class LXIntegrationTests: XCTestCase {
         guard case .audio(let url) = output else { return XCTFail("Quality request was dropped") }
         XCTAssertEqual(url.absoluteString, "https://audio.example.test/42.mp3")
         XCTAssertEqual(launches, 2)
+        #if canImport(UIKit)
+        XCTAssertNil(lastPage?.superview, "Detach the successful replacement as well")
+        #endif
     }
 
     @MainActor

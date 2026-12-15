@@ -1,5 +1,8 @@
 import Foundation
 import WebKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 enum LXOutput {
     case ready([String: [String]])
@@ -12,6 +15,10 @@ enum LXOutput {
 @MainActor
 final class LXWebSession {
     lazy var dataStore = WKWebsiteDataStore.nonPersistent()
+    #if targetEnvironment(simulator)
+    // Another source's page says nothing about this ephemeral store's readiness.
+    fileprivate var realHostReady = false
+    #endif
 }
 
 /// One job owns its page, worker, timer and network requests. A bad script can be
@@ -27,7 +34,8 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     }
 
     #if targetEnvironment(simulator)
-    private static var realHostReady = false
+    private static let coldHostTimeout: Duration = .seconds(90)
+    private let usesDefaultHostTimeout: Bool
     #endif
 
     private let timeout: Duration
@@ -53,12 +61,14 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
          hostTimeout: Duration? = nil,
          launch: (@MainActor (WKWebView, URL?) -> Void)? = nil) {
         self.timeout = timeout
-        self.session = session ?? LXWebSession()
+        let webSession = session ?? LXWebSession()
+        self.session = webSession
         // On an idle device the local document loads in milliseconds. A cold
         // Simulator may have to schedule WebContent and Network processes first.
         // Never charge that startup time to the script's execution budget.
         #if targetEnvironment(simulator)
-        self.hostTimeout = hostTimeout ?? .seconds(Self.realHostReady ? 60 : 90)
+        usesDefaultHostTimeout = hostTimeout == nil
+        self.hostTimeout = hostTimeout ?? (webSession.realHostReady ? .seconds(60) : Self.coldHostTimeout)
         #else
         self.hostTimeout = hostTimeout ?? min(timeout, .seconds(8))
         #endif
@@ -105,8 +115,11 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
         webView = page
         page.navigationDelegate = self
+        #if canImport(UIKit)
+        attachToForegroundWindow(page)
+        #endif
         phase = "loading host"
-        // Recreate a stalled, empty WebKit host once, inside the original deadline.
+        // Recreate a stalled, empty WebKit host at most once.
         // Never replay an executed worker or issue a duplicate script request.
         if !retriedHost {
             startup = Task { [weak self, weak page, hostTimeout] in
@@ -122,11 +135,36 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         else { page.loadHTMLString(LXJavaScript.html, baseURL: origin) }
     }
 
+    #if canImport(UIKit)
+    private func attachToForegroundWindow(_ page: WKWebView) {
+        // A detached WebContent process can be suspended before its first navigation.
+        // Keep the empty document behind the app without creating or activating a window.
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive &&
+                            $0.session.role == .windowApplication && $0.keyWindow != nil })?.keyWindow else { return }
+        page.isOpaque = false
+        page.backgroundColor = .clear
+        page.scrollView.backgroundColor = .clear
+        page.alpha = 0.01
+        page.isHidden = false
+        page.isUserInteractionEnabled = false
+        page.isAccessibilityElement = false
+        page.accessibilityElementsHidden = true
+        window.insertSubview(page, at: 0)
+    }
+    #endif
+
     private func retryHostOrFail() {
         guard result != nil else { return }
         guard !retriedHost, !payload.isEmpty else { finish(.failure(LXError.failed)); return }
         retriedHost = true
         releaseHost()
+        #if targetEnvironment(simulator)
+        // A replacement may need a fresh WebContent process even on a warm store.
+        // Explicit deadlines and the device budget remain shared across attempts.
+        if usesDefaultHostTimeout { armDeadline(Self.coldHostTimeout) }
+        #endif
         loadHost()
     }
 
@@ -140,7 +178,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         guard self.webView === webView, !payload.isEmpty, result != nil else { return }
         startup?.cancel()
         #if targetEnvironment(simulator)
-        if launch == nil { Self.realHostReady = true }
+        if launch == nil { session.realHostReady = true }
         #endif
         armDeadline(timeout)
         phase = "starting worker"
@@ -263,6 +301,9 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "lxEvent")
         webView?.stopLoading()
         if payload.isEmpty { webView?.evaluateJavaScript("window.stopLX?.()", completionHandler: nil) }
+        #if canImport(UIKit)
+        webView?.removeFromSuperview()
+        #endif
         webView = nil
     }
 }
