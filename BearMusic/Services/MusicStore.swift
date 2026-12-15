@@ -106,7 +106,7 @@ final class MusicStore: ObservableObject {
                 try LibraryFiles.save(library)
             }
             downloads.restoreDurations(from: library)
-            activate(autoplay: false)
+            activate(autoplay: settings.resumeOnLaunch(arguments: ProcessInfo.processInfo.arguments))
         } catch {
             canWrite = false
             message = "无法读取或创建曲库。请检查设备空间，解锁后重新打开应用。原曲库会保留。"
@@ -941,9 +941,15 @@ final class MusicStore: ObservableObject {
 
     // MARK: - Metadata
 
-    func saveLyrics(_ text: String, for track: Track) throws {
+    func adjustLyrics(_ offset: Double, for track: Track) {
+        guard canWrite, track.id == library.current?.id else { return }
+        library.setLyricOffset(offset, for: track)
+        savePosition()
+    }
+
+    func saveLyrics(_ text: String, for track: Track, allowPlain: Bool = false) throws {
         guard canWrite, library.track(track.id) != nil else { throw CocoaError(.fileWriteNoPermission) }
-        guard let parsed = LyricsLookup.timeline(text) else { throw AudioImporter.Problem.lyrics }
+        guard let parsed = LyricsLookup.timeline(text, allowPlain: allowPlain) else { throw AudioImporter.Problem.lyrics }
         let folder = LibraryFiles.folder(for: track.id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try text.write(to: LibraryFiles.lyricsURL(for: track), atomically: true, encoding: .utf8)

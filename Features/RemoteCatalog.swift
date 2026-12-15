@@ -135,6 +135,27 @@ extension CatalogSearch {
         return root
     }
 
+    static func suggestions(_ term: String, loader: CatalogLoader? = nil) async throws -> [String] {
+        guard !term.isEmpty, term.utf8.count <= 512,
+              var components = URLComponents(string: "https://music.163.com/api/search/suggest/web") else { return [] }
+        components.queryItems = [URLQueryItem(name: "s", value: term)]
+        guard let url = components.url else { return [] }
+        var request = URLRequest(url: url, timeoutInterval: 3)
+        request.httpShouldHandleCookies = false
+        let root = try await catalog(request, loader: loader)
+        try Task.checkCancellation()
+        let result = object(root["result"])
+        var terms = [String](), seen = Set<String>()
+        for key in ["songs", "artists", "albums", "playlists", "allMatch"] {
+            for item in (result[key] as? [Object] ?? []).prefix(8) {
+                let value = clean(text(item["name"], item["keyword"]))
+                guard !value.isEmpty, value.utf8.count <= 256, seen.insert(value.lowercased()).inserted else { continue }
+                terms.append(value)
+            }
+        }
+        return Array(terms.prefix(12))
+    }
+
     private static func rows(_ keyword: String, _ source: String, _ scope: SearchScope,
                              key: String, loader: CatalogLoader?) async throws -> [Object] {
         let term = keyword.trimmingCharacters(in: .whitespacesAndNewlines)

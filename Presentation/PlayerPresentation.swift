@@ -71,9 +71,9 @@ struct LyricFocus {
 
     init(index: Int, current: Int?, browsing: Bool, reduceMotion: Bool) {
         let distance = abs(index - (current ?? 0))
-        let strength = current == index ? 1.0 : 0.58 / Double(max(1, distance))
-        opacity = max(browsing ? 0.76 : 0.36, 0.36 + 0.64 * strength)
-        scale = reduceMotion ? 1 : 0.84 + 0.16 * CGFloat(strength)
+        let strength = 1 / Double(max(1, distance))
+        opacity = current == index ? 1 : browsing ? 0.78 : 0.36 + 0.04 * strength
+        scale = reduceMotion || current == index ? 1 : 0.72
     }
 }
 
@@ -81,6 +81,12 @@ struct LyricFocus {
 struct ArtworkPalette: Equatable, Sendable {
     let primary: Double
     let secondary: Double
+
+    // Keep both ends of the full-screen gradient on one hue. A little
+    // warmth in reds and a lower blue value keep highlights legible.
+    var backgroundHue: Double { primary < 0.035 ? primary + 0.025 : primary }
+    var saturation: Double { primary < 0.14 || primary > 0.93 ? 0.43 : 0.27 }
+    var brightness: Double { primary < 0.14 || primary > 0.93 ? 0.32 : 0.25 }
 
     static func fallback(for id: UUID) -> Self {
         // Swift's hashValue has a per-process salt. Mix every digit instead.
@@ -104,7 +110,8 @@ struct ArtworkPalette: Equatable, Sendable {
             else if peak == g { sector = 2 + Double(b - r) / Double(chroma) }
             else { sector = 4 + Double(r - g) / Double(chroma) }
             let bin = (Int((sector * 6).rounded()) + 36) % 36
-            bins[bin] += chroma
+            // Prefer broad fields of midtone colour over small neon highlights.
+            bins[bin] += min(145, chroma) + min(peak, 255 - peak) / 3
         }
         guard let first = bins.indices.max(by: { bins[$0] < bins[$1] }), bins[first] > 0 else {
             return fallback(for: id)

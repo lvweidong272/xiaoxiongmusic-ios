@@ -27,6 +27,18 @@ final class PlayerPresentationTests: XCTestCase {
         XCTAssertNotEqual(solo.primary, solo.secondary)
     }
 
+    func testReadingContrastAndDarkPaletteBounds() {
+        for hue in stride(from: 0.0, to: 1.0, by: 0.05) {
+            let palette = ArtworkPalette(primary: hue, secondary: 1 - hue)
+            XCTAssertTrue((0.2...0.34).contains(palette.brightness))
+            XCTAssertLessThan(palette.saturation, 0.5)
+        }
+        for index in 0...8 where index != 3 {
+            let focus = LyricFocus(index: index, current: 3, browsing: false, reduceMotion: false)
+            XCTAssertTrue((0.36...0.4).contains(focus.opacity))
+        }
+    }
+
     func testGrayscaleOrMissingArtProducesStablePerTrackTheme() {
         let expected = ArtworkPalette.fallback(for: trackID)
         XCTAssertEqual(ArtworkPalette.sample(rgba: [], for: trackID), expected)

@@ -26,14 +26,15 @@ enum AppRoute: Hashable {
 extension Color {
     static let paper = Color.white.opacity(0.92)
     static let muted = Color.white.opacity(0.52)
-    static let charcoal = Color(red: 20 / 255, green: 20 / 255, blue: 22 / 255)
+    static let charcoal = Color(red: 26 / 255, green: 26 / 255, blue: 27 / 255)
+    static let settingsBase = Color(red: 15 / 255, green: 15 / 255, blue: 16 / 255)
     static let raised = Color(red: 22 / 255, green: 22 / 255, blue: 24 / 255)
-    static let sodaMint = Color(red: 107 / 255, green: 232 / 255, blue: 194 / 255)
+    static let sodaMint = Color(red: 10 / 255, green: 202 / 255, blue: 133 / 255)
     static let coral = Color(red: 1, green: 82 / 255, blue: 99 / 255)
 }
 
 enum MusicStyle {
-    static let corner: CGFloat = 14
+    static let corner: CGFloat = 12
     static let gutter: CGFloat = 20
     static var divider: some View { Color.white.opacity(0.08).frame(height: 0.5) }
     static let label = Font.system(.subheadline, weight: .semibold)

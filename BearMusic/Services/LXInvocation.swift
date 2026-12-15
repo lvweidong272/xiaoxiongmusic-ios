@@ -54,6 +54,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     private var validation: Task<Void, Never>?
     private var requests: [Int: Task<Void, Never>] = [:]
     private var requestCount = 0
+    private(set) var failureStatus: Int?
     private var requestFailure: LXError?
     private var phase = "starting"
 
@@ -235,8 +236,9 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             requests[id] = Task { [weak self, transport] in
                 let response: LXResponse?
                 do {
-                    let received = try await transport.perform(request)
+                    let received = try await transport.perform(request, fromWorker: true)
                     try Task.checkCancellation()
+                    if received.statusCode >= 400 { self?.failureStatus = received.statusCode }
                     if [408, 504].contains(received.statusCode) { self?.requestFailure = .timeout }
                     else if received.statusCode == 429 || received.statusCode >= 500 { self?.requestFailure = .network }
                     response = received

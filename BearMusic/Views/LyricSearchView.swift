@@ -57,7 +57,7 @@ struct LyricSearchView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(.paper)
         .navigationTitle(preview == nil ? "选择歌词" : "歌词预览")
@@ -206,7 +206,7 @@ struct LyricSearchView: View {
 
     private var pastePanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("粘贴带时间标记的歌词，每行以 [00:12.50] 这样的时间开头。内容仅在本机处理。")
+            Text("粘贴带 [00:12.50] 时间标记的 LRC，或粘贴纯文本自由阅读。内容仅在本机处理。")
                 .font(.subheadline).foregroundStyle(.secondary)
             TextEditor(text: $pasted)
                 .font(.body.monospacedDigit())
@@ -217,7 +217,7 @@ struct LyricSearchView: View {
                 .padding(10)
                 .frame(minHeight: 240, maxHeight: 360)
                 .charcoalCard()
-                .accessibilityLabel("带时间标记的 LRC 歌词")
+                .accessibilityLabel("LRC 或纯文本歌词")
             HStack {
                 PasteButton(payloadType: String.self) { values in
                     guard let value = values.first else { return }
@@ -248,11 +248,10 @@ struct LyricSearchView: View {
                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
             HStack(spacing: 8) {
                 Text(sourceName(item.source))
-                Text("\(item.timeline.lines.count) 行")
+                Text("\(item.timeline.lines.count + item.timeline.plainLines.count) 行")
                 if item.duration > 0 { Text(TimeLabel.text(item.duration)) }
-                if item.duration > 0 && track.duration > 0 && abs(item.duration - track.duration) >= 1 {
-                    Text("时长差 \(Int(abs(item.duration - track.duration).rounded())) 秒")
-                }
+                Text(item.timingLabel(track.duration))
+                    .foregroundStyle(item.fits(track.duration) ? Color.sodaMint : Color.secondary)
             }
             .font(.caption.monospacedDigit()).foregroundStyle(Color.muted)
         }
@@ -264,6 +263,9 @@ struct LyricSearchView: View {
             MusicStyle.divider
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 17) {
+                    ForEach(item.timeline.plainLines.indices, id: \.self) { index in
+                        Text(item.timeline.plainLines[index]).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     ForEach(item.timeline.lines) { line in
                         HStack(alignment: .firstTextBaseline, spacing: 14) {
                             Text(TimeLabel.text(line.time))
@@ -281,7 +283,7 @@ struct LyricSearchView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     Button {
                         do {
-                            try store.saveLyrics(item.text, for: track)
+                            try store.saveLyrics(item.text, for: track, allowPlain: item.source == "paste")
                             dismiss()
                         } catch {
                             self.error = error.localizedDescription
@@ -329,7 +331,7 @@ struct LyricSearchView: View {
         guard let candidate = LyricCandidate(title: track.title, artist: track.artist, album: track.album,
                                              duration: track.duration, source: "paste", text: pasted,
                                              match: .original) else {
-            error = "没有读到有效的时间标记，请粘贴 2 MB 以内的同步 LRC 歌词。"
+            error = "请粘贴 2 MB 以内的 LRC 或纯文本歌词。"
             return
         }
         open(candidate)

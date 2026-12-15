@@ -10,16 +10,41 @@ struct LyricsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var browsing = false
     @State private var showingActions = false
+    @State private var adjusting = false
     @State private var feedback = 0
     @GestureState private var scrolling = false
 
-    private var highlighted: Int? { lyrics.index(at: time) }
+    private var offset: Double { store.library.lyricOffsetSeconds(for: track) }
+    private var highlighted: Int? { lyrics.index(at: Lyrics.adjustedTime(time, offset: offset)) }
 
     var body: some View {
+        VStack(spacing: 0) {
+            content
+            controls
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: feedback)
+        .confirmationDialog("歌词与封面", isPresented: $showingActions, titleVisibility: .visible) {
+            Button("补齐资料与歌词") { store.repairSong(track) }
+            if !lyrics.lines.isEmpty {
+                Button("调整歌词时间") { browsing = false; adjusting = true }
+                Button(browsing ? "跟随当前行" : "自由阅读") { browsing.toggle(); adjusting = false }
+            }
+            Button("手动搜词或粘贴 LRC") { store.path.append(.lyrics(track.id)) }
+            Button("修改歌曲资料与封面") { store.path.append(.songInfo(track.id)) }
+            Button("取消", role: .cancel) {}
+        }
+        .onChange(of: lyrics) { _, _ in browsing = false; adjusting = false }
+        .accessibilityAction(named: "歌词与封面") { showMenu() }
+        .accessibilityAction(named: "返回封面") { returnToCover() }
+    }
+
+    private var content: some View {
         Group {
-            if lyrics.lines.isEmpty { empty }
+            if !lyrics.plainLines.isEmpty { plain }
+            else if lyrics.lines.isEmpty { empty }
             else { lines }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .simultaneousGesture(
             DragGesture(minimumDistance: 7)
@@ -35,15 +60,88 @@ struct LyricsView: View {
                     }
                 }
         )
-        .sensoryFeedback(.impact(weight: .light), trigger: feedback)
-        .confirmationDialog("歌词与封面", isPresented: $showingActions, titleVisibility: .visible) {
-            Button("在线补齐歌词与封面") { store.repairSong(track) }
-            Button("手动搜索或粘贴歌词") { store.path.append(.lyrics(track.id)) }
-            Button("修改歌曲资料与封面") { store.path.append(.songInfo(track.id)) }
-            Button("取消", role: .cancel) {}
+    }
+
+    @ViewBuilder private var controls: some View {
+        if adjusting && !lyrics.lines.isEmpty {
+            HStack(spacing: 4) {
+                Button("−0.5s") { adjust(offset - 0.5) }.disabled(offset <= -30)
+                Spacer(minLength: 0)
+                Button { adjust(0) } label: {
+                    Text(String(format: "当前偏移 %+.1fs", offset)).lineLimit(1).minimumScaleFactor(0.78)
+                }.accessibilityHint("点按归零")
+                Spacer(minLength: 0)
+                Button("+0.5s") { adjust(offset + 0.5) }.disabled(offset >= 30)
+                Button { adjusting = false } label: {
+                    Image(systemName: "checkmark").frame(width: 36, height: 44)
+                }.accessibilityLabel("完成微调")
+            }
+            .font(.system(size: 14, weight: .medium).monospacedDigit())
+            .padding(.leading, 14).padding(.trailing, 5)
+            .background(.black.opacity(0.18), in: Capsule())
+        } else {
+            HStack(spacing: 6) {
+                if !lyrics.lines.isEmpty {
+                    Button {
+                        if browsing { browsing = false }
+                        else { adjusting = true }
+                        feedback &+= 1
+                    } label: {
+                        Text(browsing ? "跟随当前行" : "时间微调")
+                            .font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(.white.opacity(0.09), in: Capsule())
+                            .frame(minHeight: 44)
+                    }
+                } else if !lyrics.plainLines.isEmpty {
+                    Text("自由阅读").font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+                let liked = store.library.isFavorite(track)
+                Button {
+                    store.toggleFavorite(track)
+                    feedback &+= 1
+                } label: {
+                    Image(systemName: liked ? "heart.fill" : "heart")
+                        .foregroundStyle(liked ? Color.coral : Color.paper)
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel(liked ? "取消喜欢" : "喜欢")
+                Button(action: showMenu) {
+                    Image(systemName: "mic.fill").frame(width: 44, height: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("补词与更多")
+            }.font(.system(size: 21))
         }
-        .accessibilityAction(named: "歌词与封面") { showMenu() }
-        .accessibilityAction(named: "返回封面") { returnToCover() }
+    }
+
+    private func adjust(_ value: Double) {
+        browsing = false
+        feedback &+= 1
+        store.adjustLyrics(value, for: track)
+    }
+
+    private var fade: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: .clear, location: 0), .init(color: .black, location: 0.10),
+            .init(color: .black, location: 0.83), .init(color: .clear, location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    private var plain: some View {
+        GeometryReader { geometry in
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 24) {
+                    ForEach(lyrics.plainLines.indices, id: \.self) { index in
+                        Text(lyrics.plainLines[index]).font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.84)).lineSpacing(7)
+                            .simultaneousGesture(interaction(tap: {}))
+                    }
+                }
+                .padding(.vertical, geometry.size.height * 0.16)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .topLeading)
+                .background { blank }
+            }.mask(fade)
+        }
     }
 
     private func showMenu() {
@@ -105,52 +203,53 @@ struct LyricsView: View {
         }
     }
 
+    private var readingAnchor: UnitPoint { UnitPoint(x: 0.5, y: 0.28) }
+
     private var lines: some View {
         GeometryReader { geo in
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 9) {
+                    LazyVStack(alignment: .leading, spacing: 19) {
                         ForEach(lyrics.lines.indices, id: \.self) { index in
                             row(index, using: proxy).id(index)
                         }
                     }
-                    .padding(.vertical, max(0, geo.size.height / 2 - 24))
+                    .padding(.top, max(0, geo.size.height * readingAnchor.y - 12))
+                    .padding(.bottom, geo.size.height * (1 - readingAnchor.y))
                     .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .leading)
                     .background { blank }
                 }
-                .mask(LinearGradient(colors: [.clear, .black, .black, .black, .black, .clear],
-                                     startPoint: .top, endPoint: .bottom))
+                .mask(fade)
                 .onAppear {
-                    if !browsing { proxy.scrollTo(highlighted ?? 0, anchor: .center) }
+                    if !browsing { proxy.scrollTo(highlighted ?? 0, anchor: readingAnchor) }
                 }
                 .onChange(of: highlighted) { _, index in
                     if !browsing && !scrolling { center(index ?? 0, using: proxy) }
                 }
-                .overlay(alignment: .bottomTrailing) {
-                    if browsing { follow(using: proxy) }
+                .onChange(of: browsing) { _, reading in
+                    if !reading { center(highlighted ?? 0, using: proxy) }
                 }
-                .animation(reduceMotion ? nil : MusicStyle.spring, value: browsing)
             }
         }
     }
 
     private func row(_ index: Int, using proxy: ScrollViewProxy) -> some View {
         let line = lyrics.lines[index]
-        let current = index == highlighted
-        let focus = LyricFocus(index: index, current: highlighted, browsing: browsing, reduceMotion: reduceMotion)
+        let current = !browsing && index == highlighted
+        let focus = LyricFocus(index: index, current: browsing ? nil : highlighted, browsing: browsing, reduceMotion: reduceMotion)
         let jump = {
             browsing = false
             feedback &+= 1
-            seek(line.time)
+            seek(max(0, line.time - offset))
             center(index, using: proxy)
         }
         return Text(line.text)
-            .font(.title.bold())
-            .multilineTextAlignment(.leading).lineSpacing(5)
-            .foregroundStyle(.white)
+            .font(.system(size: current ? 25 : 18, weight: current ? .bold : .medium))
+            .multilineTextAlignment(.leading).lineSpacing(current ? 9 : 7)
+            .foregroundStyle(current ? Color.white : Color(red: 1, green: 0.975, blue: 0.95))
             .opacity(focus.opacity)
-            .scaleEffect(focus.scale, anchor: .leading)
-            .frame(minHeight: 48)
+            .shadow(color: .white.opacity(current && !reduceMotion ? 0.14 : 0), radius: 5)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
             .animation(reduceMotion ? nil : MusicStyle.spring, value: highlighted)
             .simultaneousGesture(interaction(tap: jump))
@@ -158,30 +257,13 @@ struct LyricsView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { jump() }
             .accessibilityAction(named: "歌词与封面") { showMenu() }
-            .accessibilityHint("跳到 \(TimeLabel.text(line.time))")
+            .accessibilityHint("跳到 \(TimeLabel.text(max(0, line.time - offset)))")
             .accessibilityAddTraits(current ? .isSelected : [])
-    }
-
-    private func follow(using proxy: ScrollViewProxy) -> some View {
-        Button {
-            browsing = false
-            feedback &+= 1
-            center(highlighted ?? 0, using: proxy)
-        } label: {
-            Label("跟随当前行", systemImage: "scope")
-                .font(MusicStyle.label).foregroundStyle(Color.paper)
-                .padding(.horizontal, 15).frame(height: 37)
-                .background(Color.raised, in: Capsule())
-                .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
-                .frame(minHeight: 44)
-        }
-        .buttonStyle(PlayerPressStyle())
-        .transition(reduceMotion ? .opacity : .scale(scale: 0.9).combined(with: .opacity))
     }
 
     private func center(_ index: Int, using proxy: ScrollViewProxy) {
         withAnimation(reduceMotion ? nil : MusicStyle.spring) {
-            proxy.scrollTo(index, anchor: .center)
+            proxy.scrollTo(index, anchor: readingAnchor)
         }
     }
 }

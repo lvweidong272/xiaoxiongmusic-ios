@@ -48,13 +48,27 @@ struct LXTransport: Sendable {
         return try await checkedURL(target.absoluteString)
     }
 
-    func perform(_ input: LXRequest) async throws -> LXResponse {
+    func perform(_ input: LXRequest, fromWorker: Bool = false) async throws -> LXResponse {
         guard ["GET", "POST", "HEAD"].contains(input.method),
               input.headers.count <= 20, (input.body?.utf8.count ?? 0) <= 262_144 else {
             throw LXError.blocked
         }
-        var url = try await checkedURL(input.url)
+        var address = input.url
+        // Only worker API calls can upgrade a legacy explicit HTTP URL. Subscriptions,
+        // generated audio addresses and every redirect still require HTTPS at entry.
+        if fromWorker && address.lowercased().hasPrefix("http://") {
+            guard !address.contains("\\"), var parts = URLComponents(string: address),
+                  parts.port == nil || parts.port == 80, parts.user == nil, parts.password == nil,
+                  let host = parts.host, Self.validHost(host.lowercased()) else { throw LXError.blocked }
+            parts.scheme = "https"
+            parts.port = nil
+            guard let upgraded = parts.string else { throw LXError.blocked }
+            address = upgraded
+        }
+        var url = try await checkedURL(address)
         let allowed = ["accept", "accept-language", "content-type", "user-agent", "x-requested-with", "referer", "origin"]
+        let workerHeaders = ["accept-encoding", "cache-control", "cookie", "authorization", "pragma", "range", "if-none-match"]
+        var seen = Set<String>()
         let deadline = TimeInterval(min(12_000, max(250, input.timeout))) / 1_000
         for hop in 0...3 {
             try Task.checkCancellation()
@@ -64,7 +78,12 @@ struct LXTransport: Sendable {
                 request.httpMethod = input.method
                 if input.method == "POST" { request.httpBody = input.body?.data(using: .utf8) }
                 for (field, value) in input.headers {
-                    guard allowed.contains(field.lowercased()), value.utf8.count <= 2_048,
+                    let key = field.lowercased()
+                    let custom = key.hasPrefix("x-") && key.count > 2
+                    guard field.utf8.count <= 96, field.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+                          seen.insert(key).inserted,
+                          allowed.contains(key) || (fromWorker && (custom || workerHeaders.contains(key))),
+                          value.utf8.count <= 2_048,
                           value.rangeOfCharacter(from: .controlCharacters) == nil else { throw LXError.blocked }
                     request.setValue(value, forHTTPHeaderField: field)
                 }

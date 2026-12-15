@@ -264,17 +264,13 @@ enum PlaybackResolver {
     private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource, skipStatic: Bool,
                                cloud: CloudLookup, verify: Verify, report: (Error) -> Void) async throws -> ResolvedAudio? {
         guard let song = track.online else { return nil }
-        if let allowed = lx.sources[song.source] {
-            for option in levels where allowed.contains(option.lx) {
-                try Task.checkCancellation()
-                do {
-                    let url = try await lx.resolve(track, quality: option.lx)
-                    if let actual = await verify(url) {
-                        return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
-                    }
-                } catch LXError.timeout { report(LXError.timeout); break }
-                catch { try Task.checkCancellation(); report(error) }
-            }
+        if lx.sources[song.source] != nil {
+            do {
+                let hit = try await lx.resolveVerified(track, qualities: levels.map(\.lx), verify: verify)
+                if let quality = levels.first(where: { $0.lx == hit.quality }) {
+                    return ResolvedAudio(url: hit.url, quality: quality.rawValue, source: song.source, cached: false)
+                }
+            } catch { try Task.checkCancellation(); report(error) }
         }
         try Task.checkCancellation()
         if !skipStatic, let raw = song.url {
@@ -314,7 +310,8 @@ enum PlaybackResolver {
 
     /// Read only a few bytes even when the origin ignores Range. A web error
     /// or a premium redirect must not enter the player or the warm queue.
-    static func probe(_ url: URL, redirects: Int = 3, report: (Error) -> Void = { _ in }) async -> URL? {
+    static func probe(_ url: URL, redirects: Int = 3, status: (Int) -> Void = { _ in },
+                      report: (Error) -> Void = { _ in }) async -> URL? {
         guard StreamPolicy.accepts(url), !Task.isCancelled else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
@@ -333,8 +330,9 @@ enum PlaybackResolver {
                 guard redirects > 0 else { throw LXError.blocked }
                 let next = try await LXTransport.live.checkedRedirect(response)
                 session.invalidateAndCancel()
-                return await probe(next, redirects: redirects - 1, report: report)
+                return await probe(next, redirects: redirects - 1, status: status, report: report)
             }
+            if response.statusCode >= 400 { status(response.statusCode) }
             guard [200, 206].contains(response.statusCode),
                   let target = raw.url, target.scheme == "https",
                   let host = target.host, LXTransport.validHost(host) else { return nil }

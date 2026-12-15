@@ -15,6 +15,34 @@ struct MusicLibrary: Codable, Equatable, Sendable {
     private(set) var playlists: [UserPlaylist] = []
     private(set) var totalListeningSeconds: Double = 0
 
+    private struct Adjustment: Equatable, Codable, Sendable {
+        let id: UUID
+        let recording: SongMatch.RecordingKey?
+        let duration: Double
+        let lyricOffsetSeconds: Double
+
+        func matches(_ track: Track, key: SongMatch.RecordingKey?) -> Bool {
+            id == track.id || (key != nil && recording == key && SongMatch.compatibleDuration(duration, track.duration))
+        }
+    }
+    private var adjustments: [Adjustment] = []
+
+    func lyricOffsetSeconds(for track: Track) -> Double {
+        guard !adjustments.isEmpty else { return 0 }
+        if let exact = adjustments.last(where: { $0.id == track.id }) { return exact.lyricOffsetSeconds }
+        let key = SongMatch.recordingKey(title: track.title, artist: track.artist)
+        return adjustments.last(where: { $0.matches(track, key: key) })?.lyricOffsetSeconds ?? 0
+    }
+
+    mutating func setLyricOffset(_ seconds: Double, for track: Track) {
+        guard seconds.isFinite else { return }
+        let key = SongMatch.recordingKey(title: track.title, artist: track.artist)
+        adjustments.removeAll { $0.matches(track, key: key) }
+        let value = (min(30, max(-30, seconds)) * 2).rounded() / 2
+        guard value != 0 else { return }
+        adjustments.append(Adjustment(id: track.id, recording: key, duration: track.duration, lyricOffsetSeconds: value))
+    }
+
     var current: Track? { track(queue.currentID) }
     var collection: [Track] { tracks.filter { $0.queueOnly != true } }
 
@@ -210,6 +238,8 @@ struct MusicLibrary: Codable, Equatable, Sendable {
 extension MusicLibrary {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        adjustments = try values.decodeIfPresent([Adjustment].self, forKey: .adjustments) ?? []
+        adjustments.removeAll { !(-30...30).contains($0.lyricOffsetSeconds) }
         tracks = try values.decode([Track].self, forKey: .tracks)
         stats = try values.decode([UUID: ListeningStats].self, forKey: .stats)
         queue = try values.decode(PlaybackQueue.self, forKey: .queue)

@@ -38,8 +38,7 @@ struct PlayerCover: View {
 
     private var scale: CGFloat {
         guard !reduceMotion else { return 1 }
-        let resting: CGFloat = playing ? 1 : 0.974
-        return resting - min(0.035, abs(displacement) / max(1, side) * 0.18)
+        return 1 - min(0.035, abs(displacement) / max(1, side) * 0.18)
     }
 
     private var changeTransition: AnyTransition {
@@ -53,7 +52,7 @@ struct PlayerCover: View {
 
     var body: some View {
         ZStack {
-            let shape = RoundedRectangle(cornerRadius: min(17, side * 0.1), style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             CoverImage(image: artwork?.image, palette: palette)
                 .animation(reduceMotion ? nil : .easeIn(duration: 0.17), value: artwork?.trackID)
                 .frame(width: side, height: side)
@@ -76,7 +75,7 @@ struct PlayerCover: View {
         .frame(width: side, height: side)
         .animation(reduceMotion ? nil : MusicStyle.spring, value: track.id)
         .clipped()
-        .shadow(color: .black.opacity(0.38), radius: 18, y: 10)
+        .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
         .animation(reduceMotion ? nil : MusicStyle.spring, value: playing)
         .contentShape(Rectangle())
         .gesture(

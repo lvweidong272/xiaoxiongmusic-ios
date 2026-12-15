@@ -14,6 +14,15 @@ struct LyricCandidate: Identifiable, Sendable {
     let timeline: Lyrics
     let match: Match
 
+    func fits(_ seconds: Double) -> Bool {
+        duration > 0 && seconds > 0 && abs(duration - seconds) <= 3
+    }
+
+    func timingLabel(_ seconds: Double) -> String {
+        guard seconds.isFinite, duration.isFinite, seconds > 0, duration > 0 else { return "时长未知" }
+        return fits(seconds) ? "时长吻合" : String(format: "时长差 %.1f 秒", abs(duration - seconds))
+    }
+
     enum Match: Int, Sendable {
         case original, recording, alternative
 
@@ -28,7 +37,7 @@ struct LyricCandidate: Identifiable, Sendable {
 
     init?(title: String, artist: String, album: String, duration: Double, source: String,
           text: String?, match: Match) {
-        guard let text, let timeline = LyricsLookup.timeline(text) else { return nil }
+        guard let text, let timeline = LyricsLookup.timeline(text, allowPlain: source == "paste") else { return nil }
         self.title = title
         self.artist = artist
         self.album = album
@@ -91,15 +100,11 @@ enum LyricsLookup {
         return text
     }
 
-    static func timeline(_ text: String) -> Lyrics? {
+    static func timeline(_ text: String, allowPlain: Bool = false) -> Lyrics? {
         guard !text.isEmpty, text.utf8.count <= 2_000_000 else { return nil }
         let parsed = Lyrics(text)
-        let markers = ["纯音乐", "純音樂", "暂无歌词", "暂无同步歌词", "暂时没有歌词", "此歌曲为纯音乐",
-                       "instrumental", "no lyrics", "lyrics unavailable"]
-        guard !parsed.lines.isEmpty,
-              !parsed.lines.allSatisfy({ line in
-                  markers.contains { line.text.lowercased().hasPrefix($0) }
-              }) else { return nil }
+        if allowPlain && !parsed.plainLines.isEmpty { return parsed }
+        guard parsed.hasSynchronizedText else { return nil }
         return parsed
     }
 
@@ -250,10 +255,11 @@ enum LyricsLookup {
         return sorted(found, original: original, sources: sources)
     }
 
-    private static func sorted(_ found: [LyricCandidate], original: Track, sources: [String]) -> [LyricCandidate] {
+    static func sorted(_ found: [LyricCandidate], original: Track, sources: [String]) -> [LyricCandidate] {
         var distinct = Set<[LyricLine]>()
         let priority = sources + ["lrclib"]
         let ranked = found.sorted { a, b in
+            if a.fits(original.duration) != b.fits(original.duration) { return a.fits(original.duration) }
             if a.match != b.match { return a.match.rawValue < b.match.rawValue }
             let aDelta = abs(a.duration - original.duration), bDelta = abs(b.duration - original.duration)
             if aDelta != bDelta { return aDelta < bDelta }
@@ -280,6 +286,10 @@ enum LyricsLookup {
             }
         }
         let options = candidates.sorted {
+            let duration = query.track.duration
+            let left = duration > 0 && $0.track.duration > 0 && abs($0.track.duration - duration) <= 3
+            let right = duration > 0 && $1.track.duration > 0 && abs($1.track.duration - duration) <= 3
+            if left != right { return left }
             if $0.match != $1.match { return $0.match.rawValue < $1.match.rawValue }
             let wanted = artists(query.artist)
             let first = artists($0.track.artist) == wanted

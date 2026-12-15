@@ -359,3 +359,123 @@ private actor SearchCursors {
         pages.append((term, page, cursor))
     }
 }
+
+/// Rank local text only. A fuzzy hit never establishes recording identity or playback rights.
+enum MusicSearch {
+    private static let cache: NSCache<NSString, NSArray> = {
+        let cache = NSCache<NSString, NSArray>()
+        cache.countLimit = 6000
+        return cache
+    }()
+
+    static func compact(_ text: String) -> String {
+        text.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil)
+            .lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    private static func romanizations(_ text: String) -> [String] {
+        if let found = cache.object(forKey: text as NSString) as? [String] { return found }
+        // Foundation's .toLatin uses the system CFStringTransform transliterator.
+        let latin = text.applyingTransform(.toLatin, reverse: false) ?? text
+        let words = latin.folding(options: .diacriticInsensitive, locale: nil)
+            .lowercased().split { !$0.isLetter && !$0.isNumber }
+        let result = [words.joined(), String(words.compactMap(\.first))]
+        cache.setObject(result as NSArray, forKey: text as NSString)
+        return result
+    }
+
+    struct Query: Sendable {
+        let term: String
+        let roman: Bool
+        init(_ text: String) {
+            term = compact(text)
+            roman = term.utf8.allSatisfy { $0 < 128 }
+        }
+
+        private func scoreKey(_ key: String) -> Int {
+            if key == term { return 100 }
+            if key.hasPrefix(term) { return 90 }
+            if key.contains(term) { return 75 }
+            guard term.count >= 2 else { return 0 }
+            // Ordered matches with one or two skipped characters within the match.
+            let letters = Array(term)
+            var waiting = [Int: Int]()
+            for (position, letter) in key.enumerated() {
+                var next = [Int: Int]()
+                for (count, start) in waiting where position - start - count <= 2 {
+                    if letters[count] == letter {
+                        if count + 1 == letters.count { return 59 - (position - start - count) * 4 }
+                        next[count + 1] = max(next[count + 1] ?? 0, start)
+                    } else {
+                        next[count] = max(next[count] ?? 0, start)
+                    }
+                }
+                if letters.first == letter { next[1] = position }
+                waiting = next
+            }
+            return 0
+        }
+
+        func score(_ text: String) -> Int {
+            guard !term.isEmpty else { return 0 }
+            let direct = scoreKey(compact(text))
+            guard roman, direct < 75, text.utf8.contains(where: { $0 >= 128 }) else { return direct }
+            return max(direct, (romanizations(text).map(scoreKey).max() ?? 0) - 8)
+        }
+
+        func ranked<T>(_ values: [T], fields: (T) -> [String]) -> [T] {
+            guard !term.isEmpty else { return values }
+            var results = [(T, Int)]()
+            for value in values {
+                if Task.isCancelled { return [] }
+                let rank = fields(value).map(score).max() ?? 0
+                if rank > 0 { results.append((value, rank)) }
+            }
+            return results.sorted { $0.1 > $1.1 }.map(\.0)
+        }
+    }
+
+    struct Suggestion: Identifiable, Sendable {
+        enum Origin: Sendable { case history, library, online }
+        let text: String
+        let origin: Origin
+        var id: String { compact(text) }
+    }
+
+    // A nonisolated async call keeps romanization off the UI executor while
+    // inheriting cancellation from the search field's current task.
+    static func localSuggestions(_ text: String, history: [String], library: [Track]) async -> [Suggestion] {
+        suggestions(text, history: history, library: library)
+    }
+
+    static func suggestions(_ text: String, history: [String], library: [Track], remote: [String] = []) -> [Suggestion] {
+        let query = Query(text)
+        guard !query.term.isEmpty else { return [] }
+        var seen = Set<String>(), output = [Suggestion]()
+        func append(_ values: [String], _ origin: Suggestion.Origin, count: Int) {
+            var remaining = count
+            for value in values where !value.isEmpty {
+                let suggestion = Suggestion(text: value, origin: origin)
+                guard !suggestion.id.isEmpty, seen.insert(suggestion.id).inserted else { continue }
+                output.append(suggestion)
+                remaining -= 1
+                if remaining == 0 { break }
+            }
+        }
+        append(query.ranked(history) { [$0] }, .history, count: 3)
+        let fields = library.flatMap { [$0.title, $0.artist, $0.album] }
+        append(query.ranked(fields) { [$0] }, .library, count: 4)
+        append(remote, .online, count: 6)
+        return output
+    }
+
+    static func alternative(_ text: String) -> String? {
+        let bare = text.replacingOccurrences(of: #"[\(（\[【][^\)）\]】]*[\)）\]】]"#, with: " ", options: .regularExpression)
+        let tokens = bare.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let cleaned = tokens.joined(separator: " ")
+        if !cleaned.isEmpty && cleaned != text { return cleaned }
+        if tokens.count > 1 { return tokens.max { $0.count < $1.count } }
+        guard let word = tokens.first, word.count >= 4 else { return nil }
+        return String(word.dropLast())
+    }
+}

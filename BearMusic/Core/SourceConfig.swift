@@ -55,6 +55,21 @@ struct SourceConfig: Equatable, Codable, Sendable {
     var subscription: String?
     var audioEndpoint: String?
     var quality = SoundQuality.auto
+    // Optional backing preserves older synthesized Codable payloads.
+    private var waveformPreference: Bool?
+    private var autoplayPreference: Bool?
+    var showWaveform: Bool {
+        get { waveformPreference ?? false }
+        set { waveformPreference = newValue }
+    }
+    var autoplay: Bool {
+        get { autoplayPreference ?? false }
+        set { autoplayPreference = newValue }
+    }
+    func resumeOnLaunch(arguments: [String]) -> Bool {
+        autoplay && !arguments.contains("-preview")
+    }
+
     var preload = true
     var cacheMB = 512
     var repair = true
@@ -126,7 +141,7 @@ struct SourceConfig: Equatable, Codable, Sendable {
 }
 
 enum SongMatch {
-    struct RecordingKey: Hashable {
+    struct RecordingKey: Hashable, Codable, Sendable {
         let title: String
         let performers: Set<String>
     }

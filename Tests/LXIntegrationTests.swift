@@ -59,6 +59,135 @@ final class LXIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testManifestReviewMigrationPriorityAndRollback() async throws {
+        let links = ["https://api.example.test/a.js", "https://api.example.test/b.js"]
+        for json in [
+            #"{"scripts":[{"name":"A","url":"https://api.example.test/a.js"},{"url":"https://api.example.test/b.js"}]}"#,
+            #"{"sources":["https://api.example.test/a.js","https://api.example.test/b.js"]}"#,
+            #"["https://api.example.test/a.js","https://api.example.test/b.js","https://api.example.test/a.js"]"#
+        ] { XCTAssertEqual(try LXManifest.links(json), links) }
+        XCTAssertNil(try LXManifest.links(#"{"lines":[{"id":"kw"}]}"#))
+        XCTAssertThrowsError(try LXManifest.links(#"["http://api.example.test/a.js"]"#))
+        XCTAssertThrowsError(try LXManifest.links(#"["https://user@api.example.test/a.js"]"#))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var legacy = try LXDefinition(script: Self.sample + "\nlx.on('request', () => { throw Error('failed') })")
+        legacy.sources = ["kw": ["320k"]]
+        try JSONEncoder().encode(legacy).write(to: folder.appendingPathComponent("source.json"))
+        let lx = LXSource(directory: folder, transport: Self.transport)
+        XCTAssertEqual(lx.name, "小熊测试")
+        XCTAssertEqual(LXScript.digest("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let valid = try lx.preview(Self.sample, from: links[0])
+        XCTAssertTrue(valid.changed)
+        XCTAssertEqual(lx.scripts.count, 1)
+        try await lx.install([valid], subscription: "https://api.example.test/list.json")
+        XCTAssertFalse(try lx.preview(Self.sample, from: links[0]).changed)
+        let update = try lx.preview(Self.sample + "\n// same version, new bytes", from: links[0])
+        XCTAssertTrue(update.changed)
+        XCTAssertEqual(update.id, valid.id)
+        let url = try await lx.resolve(track, quality: "320k")
+        XCTAssertEqual(url.lastPathComponent, "42.mp3")
+        let lyric = try await lx.lyrics(track)
+        XCTAssertEqual(lyric, "[00:01.20]下雨天")
+        let bad = try lx.preview("/** @name Bad */\nthrow Error('broken')", from: links[1])
+        do {
+            try await lx.install([update, bad], subscription: nil)
+            XCTFail("A failed batch must roll back")
+        } catch LXError.failed {}
+        try lx.edit(valid.id, move: -1)
+        try lx.edit(valid.id, enabled: false)
+        let restored = LXSource(directory: folder, transport: Self.transport)
+        XCTAssertEqual(restored.manifest.subscription, "https://api.example.test/list.json")
+        XCTAssertEqual(restored.scripts.first?.sha256, valid.script.sha256)
+        XCTAssertEqual(restored.scripts.first?.enabled, false)
+        XCTAssertNil(restored.sources["tx"])
+        try restored.edit(valid.id, enabled: true)
+        XCTAssertEqual(restored.sources["tx"], ["flac24bit"])
+        try restored.edit(valid.id, remove: true)
+        XCTAssertEqual(LXSource(directory: folder, transport: Self.transport).scripts.count, 1)
+    }
+
+    @MainActor
+    func testChainRetriesTimedOutRequestsInvalidAudioAndPlaceholderLyrics() async throws {
+        let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.test") }, send: { request in
+            guard request.url?.lastPathComponent == "timeout" else { return try await Self.transport.send(request) }
+            throw URLError(.timedOut)
+        })
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: transport)
+        let first = #"""
+        /** @name 首选 */
+        lx.on('request', ({action,info}) => {
+            if (action === 'lyric') return '[00:00]暂无歌词';
+            if (info.type === '128k') return 'https://audio.example.test/stale';
+            return new Promise((resolve,reject) =>
+                lx.request('https://api.example.test/timeout', () => reject(Error('timeout'))));
+        });
+        lx.send('inited', {sources:{kw:{type:'music',actions:['musicUrl','lyric'],qualitys:['320k','128k']}}});
+        """#
+        try await source.install(first)
+        try await source.install(Self.sample.replacingOccurrences(of: "['320k', '128k', '320k', 'bad']", with: "['320k']"))
+        let recovered = try await source.resolve(track, quality: "320k")
+        XCTAssertEqual(recovered.lastPathComponent, "42.mp3")
+        let valid = try await source.resolveVerified(track, qualities: ["128k", "320k"], verify: {
+            $0.lastPathComponent == "stale" ? nil : $0
+        })
+        XCTAssertEqual(valid.name, "小熊测试")
+        let text = try await source.lyrics(track)
+        XCTAssertEqual(text, "[00:01.20]下雨天")
+        let status = try await source.diagnose("qs")
+        XCTAssertEqual(status, "无脚本支持")
+    }
+
+    @MainActor
+    func testWorkerAESAndAliases() async throws {
+        let check = #"""
+        if (window !== self || global !== self || self.fetch || self.XMLHttpRequest || self.document ||
+            Object.getOwnPropertyDescriptor(self, 'window').writable) throw Error('worker boundary')
+        const aes = lx.utils.crypto.aesEncrypt, buf = lx.utils.buffer;
+        const data = buf.from('小熊音乐-12345678'), iv = new Uint8Array(16).fill(2);
+        for (const [mode, expected] of [
+            ['aes-128-ecb','a4b278777255353fb3b69a1463a8d93b5a2b875fafaa9526641570d5596b8982'],
+            ['aes-128-cbc','e11b9682fa77cebfe66034520a09833a35f81455318bd8e3cb44d5337904c108'],
+            ['aes-256-cbc','4e75f742f09ecd65f6301902d2905f91635c02fe40b71de3356e67b642c1a9be']
+        ]) {
+            const key = new Uint8Array(mode.includes('256') ? 32 : 16).fill(1)
+            if (buf.bufToString(aes(data, mode, key, iv), 'hex') !== expected) throw Error(mode)
+        }
+        """#
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: Self.transport)
+        try await source.install(Self.sample + "\n" + check)
+    }
+
+    func testIsolatedHeadersAndUpgrade() async throws {
+        let transport = LXTransport(isPublicHost: { $0 == "api.example.test" }, send: { request in
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertEqual(request.url?.absoluteString, "https://api.example.test/song")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "synthetic=1")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "synthetic")
+            return LXResponse(statusCode: 200, headers: ["set-cookie": "ignored"], body: "")
+        })
+        func input(_ address: String, _ headers: [String: String]) -> LXRequest {
+            LXRequest(url: address, method: "GET", headers: headers, body: nil, timeout: 1000)
+        }
+        let address = "http://api.example.test:80/song"
+        let response = try await transport.perform(input(address, ["cookie": "synthetic=1", "authorization": "synthetic",
+            "accept-encoding": "gzip", "cache-control": "no-cache", "x-sample": "ok"]), fromWorker: true)
+        XCTAssertNil(response.headers["set-cookie"])
+        for bad in [input(address, ["x-unsafe": "x\r\ny"]), input(address, ["x-bad:": "bad"]),
+                    input(address, ["Host": "bad"]), input(address, ["cookie": String(repeating: "x", count: 2049)]),
+                    input("http://user@api.example.test/", [:]), input("http://127.0.0.1/", [:]),
+                    input("http://localhost/", [:]), input("http://private.example.test/", [:])] {
+            do { _ = try await transport.perform(bad, fromWorker: true); XCTFail("Unsafe request") }
+            catch LXError.blocked {}
+        }
+    }
+
+    @MainActor
     func testHostThatNeverStartsCannotWaitForTheScriptDeadline() async throws {
         var launches = 0
         let job = LXInvocation(timeout: .seconds(15), transport: Self.transport,

@@ -128,6 +128,7 @@ struct DownloadButton: View {
 struct DownloadsView: View {
     @EnvironmentObject private var downloads: DownloadStore
     @EnvironmentObject private var store: MusicStore
+    @State private var query = ""
     @State private var deleting: DownloadStore.Item?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -141,12 +142,14 @@ struct DownloadsView: View {
                         taskRow(job)
                     }
                 }
-                if !downloads.items.isEmpty {
+                let filter = MusicSearch.Query(query)
+                let matches = filter.ranked(downloads.items) { [$0.title, $0.artist] }
+                if !matches.isEmpty {
                     Text("已下载").font(.headline).padding(.top, 10)
-                    ForEach(downloads.items) { item in
+                    ForEach(matches) { item in
                         songRow(item).padding(.bottom, 10).rowDivider(inset: 63)
                     }
-                } else if downloads.jobs.isEmpty {
+                } else if downloads.jobs.isEmpty && query.isEmpty {
                     ContentUnavailableView {
                         Label("还没有下载歌曲", systemImage: "arrow.down.circle")
                     } description: {
@@ -154,7 +157,8 @@ struct DownloadsView: View {
                     }
                     .padding(.top, 8)
                 }
-                let local = store.library.collection.filter { $0.online == nil }
+                let local = filter.ranked(store.library.collection.filter { $0.online == nil }) { [$0.title, $0.artist, $0.album] }
+                if !query.isEmpty && local.isEmpty && matches.isEmpty { ContentUnavailableView.search(text: query) }
                 if !local.isEmpty {
                     Text("已在本机 · \(local.count)").font(.headline).padding(.top, 12)
                     ForEach(local) { track in
@@ -165,8 +169,9 @@ struct DownloadsView: View {
             .padding(.horizontal, MusicStyle.gutter)
             .padding(.vertical, 18)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .navigationTitle("已下载")
+        .searchable(text: $query, prompt: "歌曲、歌手或拼音")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)

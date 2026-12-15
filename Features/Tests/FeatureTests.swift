@@ -285,3 +285,83 @@ final class DownloadJournalTests: XCTestCase {
                                                 resumed: true, expected: 512, bytes: 512, encoded: false))
     }
 }
+
+final class ListeningExperienceTests: XCTestCase {
+    func testLaunchDefaultsAndPreviewOverride() throws {
+        var preferences = SourceConfig()
+        XCTAssertFalse(preferences.autoplay)
+        XCTAssertFalse(preferences.showWaveform)
+        preferences.autoplay = true
+        preferences.showWaveform = true
+        let saved = try JSONDecoder().decode(SourceConfig.self, from: JSONEncoder().encode(preferences))
+        XCTAssertTrue(saved.showWaveform)
+        XCTAssertTrue(saved.resumeOnLaunch(arguments: []))
+        XCTAssertFalse(saved.resumeOnLaunch(arguments: ["BearMusic", "-preview", "lyrics"]))
+    }
+
+    func testPinyinOrderedGapsAndCompletionPriority() {
+        let song = Track(title: "朋友的酒", artist: "周杰伦", album: "夜曲", filename: "", duration: 180)
+        for term in ["pydj", "PENGyouDEjiu", "ZJL", "zhoujielun", "朋的酒", "朋酒"] {
+            XCTAssertEqual(MusicSearch.Query(term).ranked([song]) { [$0.title, $0.artist] }.count, 1, term)
+        }
+        XCTAssertEqual(MusicSearch.Query("酒朋").score(song.title), 0)
+        XCTAssertGreaterThan(MusicSearch.Query("夜").score("夜曲"), MusicSearch.Query("夜").score("深夜"))
+        let history = ["夜晚", "夜曲"]
+        let list = MusicSearch.suggestions("夜", history: history, library: [song], remote: ["夜晚", "夜空"])
+        XCTAssertEqual(list.map(\.text), ["夜晚", "夜曲", "夜空"])
+        XCTAssertEqual(list.first?.origin, .history)
+        XCTAssertEqual(MusicSearch.suggestions("zjl", history: [], library: [song]).first?.origin, .library)
+        XCTAssertEqual(MusicSearch.alternative("夜曲（原版） - 周杰伦"), "夜曲 周杰伦")
+        XCTAssertEqual(MusicSearch.alternative("夜曲 周杰伦"), "周杰伦")
+        XCTAssertNil(MusicSearch.alternative("夜曲"))
+    }
+
+    func testRemoteCompletionUsesOnlyHTTPSAndDeduplicates() async throws {
+        let suggestions = try await CatalogSearch.suggestions("夜&雨") { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.scheme, "https")
+            XCTAssertEqual(url.host, "music.163.com")
+            XCTAssertEqual(url.path, "/api/search/suggest/web")
+            XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value, "夜&雨")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            return Data(#"{"code":200,"result":{"songs":[{"name":"夜曲"}],"artists":[{"name":"周杰伦"}],"albums":[{"name":"夜曲"}]}}"#.utf8)
+        }
+        XCTAssertEqual(suggestions, ["夜曲", "周杰伦"])
+    }
+
+    func testOffsetsPersistPerRecordingAndReset() throws {
+        var library = MusicLibrary()
+        let song = Track(title: "夜曲", artist: "周杰伦", album: "", filename: "", duration: 200)
+        var other = Track(title: "夜曲（完整版）", artist: "周杰伦", album: "", filename: "", duration: 202)
+        XCTAssertEqual(library.lyricOffsetSeconds(for: song), 0)
+        library.setLyricOffset(1.6, for: song)
+        library = try JSONDecoder().decode(MusicLibrary.self, from: JSONEncoder().encode(library))
+        XCTAssertEqual(library.lyricOffsetSeconds(for: song), 1.5)
+        XCTAssertEqual(library.lyricOffsetSeconds(for: other), 1.5)
+        other.duration = 244
+        XCTAssertEqual(library.lyricOffsetSeconds(for: other), 0)
+        library.setLyricOffset(-31, for: song)
+        XCTAssertEqual(library.lyricOffsetSeconds(for: song), -30)
+        library.setLyricOffset(45, for: song)
+        XCTAssertEqual(library.lyricOffsetSeconds(for: song), 30)
+        library.setLyricOffset(0, for: song)
+        XCTAssertEqual(library.lyricOffsetSeconds(for: song), 0)
+        XCTAssertEqual(Lyrics.adjustedTime(0.1, offset: -0.5), 0)
+        XCTAssertEqual(Lyrics("[00:02]夜曲").index(at: Lyrics.adjustedTime(1.5, offset: 0.5)), 0)
+    }
+
+    func testTimingPriorityAndExplicitPlainReading() throws {
+        let song = Track(title: "夜曲", artist: "周杰伦", album: "", filename: "", duration: 200)
+        let good = try XCTUnwrap(LyricCandidate(title: "歌", artist: "甲", album: "", duration: 203, source: "kw",
+                                               text: "[00:02]甲", match: .alternative))
+        let other = try XCTUnwrap(LyricCandidate(title: "歌", artist: "甲", album: "", duration: 196, source: "wy",
+                                                text: "[00:02]乙", match: .recording))
+        XCTAssertEqual(LyricsLookup.sorted([other, good], original: song, sources: ["wy", "kw"]).first?.id, good.id)
+        XCTAssertEqual(good.timingLabel(200), "时长吻合")
+        XCTAssertTrue(other.timingLabel(200).hasPrefix("时长差"))
+        let plain = try XCTUnwrap(LyricsLookup.timeline("第一句\n第二句", allowPlain: true))
+        XCTAssertEqual(plain.plainLines, ["第一句", "第二句"])
+        XCTAssertNil(plain.index(at: 10))
+        XCTAssertNil(LyricsLookup.timeline("纯文本"))
+    }
+}

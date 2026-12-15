@@ -8,6 +8,18 @@ struct LyricLine: Identifiable, Hashable, Sendable {
 
 struct Lyrics: Equatable, Sendable {
     let lines: [LyricLine]
+    let plainLines: [String]
+    var hasSynchronizedText: Bool {
+        let markers = ["纯音乐", "純音樂", "暂无歌词", "暂无同步歌词", "暂时没有歌词", "此歌曲为纯音乐",
+                       "instrumental", "no lyrics", "lyrics unavailable"]
+        return lines.contains { line in
+            !markers.contains { line.text.lowercased().hasPrefix($0) }
+        }
+    }
+
+    static func adjustedTime(_ time: Double, offset: Double) -> Double {
+        max(0, time + offset)
+    }
 
     init(_ source: String = "") {
         var grouped: [Int: [String]] = [:]
@@ -45,6 +57,9 @@ struct Lyrics: Equatable, Sendable {
             result.append(LyricLine(time: seconds, text: text))
         }
         lines = result
+        plainLines = result.isEmpty ? source.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: trim) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("[") } : []
     }
 
     /// The last line starting at or before the playhead, including after a backward seek.

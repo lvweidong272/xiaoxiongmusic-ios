@@ -112,25 +112,18 @@ struct PlayerAtmosphere: View {
     private var breathing: Bool { playing && phase == .active && !reduceMotion }
 
     var body: some View {
-        GeometryReader { geo in
-            let span = max(geo.size.width, geo.size.height * 0.64)
-            ZStack {
-                Color.black
-                RadialGradient(colors: [palette.wash, .clear],
-                               center: UnitPoint(x: expanded ? 0.38 : 0.22, y: 0.23),
-                               startRadius: 0, endRadius: span * (expanded ? 1.06 : 0.96))
-                RadialGradient(colors: [palette.accent.opacity(0.54), .clear],
-                               center: UnitPoint(x: 0.96, y: expanded ? 0.19 : 0.29),
-                               startRadius: 0, endRadius: span * 0.78)
-                LinearGradient(stops: [
-                    .init(color: .black.opacity(0.42), location: 0),
-                    .init(color: .clear, location: 0.28),
-                    .init(color: .black.opacity(0.48), location: 0.53),
-                    .init(color: .black, location: 0.73)
-                ], startPoint: .top, endPoint: .bottom)
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: palette)
+        let hue = palette.backgroundHue
+        let top = palette.brightness
+        LinearGradient(stops: [
+            .init(color: Color(hue: hue, saturation: palette.saturation, brightness: top * 0.88), location: 0),
+            .init(color: Color(hue: hue, saturation: palette.saturation, brightness: top), location: 0.21),
+            .init(color: Color(hue: hue, saturation: palette.saturation + 0.035, brightness: top * 0.64), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+        .overlay {
+            RadialGradient(colors: [.white.opacity(expanded ? 0.035 : 0.008), .clear],
+                           center: .topLeading, startRadius: 0, endRadius: 650)
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: palette)
         .allowsHitTesting(false)
         .task(id: breathing) {
             guard breathing else {

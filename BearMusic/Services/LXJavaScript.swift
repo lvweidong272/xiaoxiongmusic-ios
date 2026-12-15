@@ -41,6 +41,9 @@ enum LXJavaScript {
                              'caches','navigator','postMessage','RTCPeerConnection']) {
                 try { Object.defineProperty(self, key, { value: undefined, configurable: false }); } catch {}
             }
+            for (const key of ['window', 'global']) {
+                Object.defineProperty(self, key, { value: self, writable: false, configurable: false });
+            }
             const EVENT_NAMES = Object.freeze({ inited: 'inited', request: 'request', updateAlert: 'updateAlert' });
             let handler, started = false, initialized = false, done = false, nextID = 0;
             const requests = new Map();
@@ -142,6 +145,70 @@ enum LXJavaScript {
                 return buffer.bufToString(digest.buffer, 'hex');
             }
 
+            // FIPS 197. Expand the key once per message, then encrypt column-major
+            // blocks with PKCS#7 padding. S-box computed in GF(2^8) at startup.
+            const xtime = x => ((x << 1) ^ ((x & 128) ? 0x11b : 0)) & 255;
+            const sbox = new Uint8Array(256);
+            sbox[0] = 0x63;
+            for (let i = 0, x = 1, inverse = 1; i < 255; i++) {
+                let r = inverse, value = r ^ 0x63;
+                for (let n = 0; n < 4; n++) {
+                    r = ((r << 1) | (r >>> 7)) & 255;
+                    value ^= r;
+                }
+                sbox[x] = value;
+                x ^= xtime(x);
+                // Divide by 3 via multiplication by 0xf6.
+                let product = 0;
+                for (let k = 0xf6; k; k >>= 1) {
+                    if (k & 1) product ^= inverse;
+                    inverse = xtime(inverse);
+                }
+                inverse = product;
+            }
+            function aesEncrypt(input, mode, rawKey, iv) {
+                mode = String(mode).toLowerCase();
+                const wide = mode === 'aes-256-cbc', cbc = mode !== 'aes-128-ecb';
+                if (!wide && cbc && mode !== 'aes-128-cbc') throw Error('AES mode');
+                const data = buffer.from(input), key = buffer.from(rawKey), prev = buffer.from(iv || []).slice();
+                if (key.length !== (wide ? 32 : 16) || (cbc && prev.length !== 16)) throw Error('AES key or IV');
+                const rounds = wide ? 14 : 10, keys = new Uint8Array(16 * (rounds + 1));
+                keys.set(key);
+                for (let i = key.length, rc = 1; i < keys.length; i += 4) {
+                    const t = keys.slice(i - 4, i);
+                    if (i % key.length === 0) {
+                        t.set([sbox[t[1]] ^ rc, sbox[t[2]], sbox[t[3]], sbox[t[0]]]);
+                        rc = xtime(rc);
+                    } else if (wide && i % key.length === 16) {
+                        for (let j = 0; j < 4; j++) t[j] = sbox[t[j]];
+                    }
+                    for (let j = 0; j < 4; j++) keys[i+j] = keys[i+j-key.length] ^ t[j];
+                }
+                const pad = 16 - data.length % 16, out = new Uint8Array(data.length + pad);
+                out.set(data);
+                out.fill(pad, data.length);
+                const shifted = new Uint8Array(16);
+                for (let offset = 0; offset < out.length; offset += 16) {
+                    const block = out.subarray(offset, offset + 16);
+                    for (let j = 0; j < 16; j++) block[j] ^= keys[j] ^ (cbc ? prev[j] : 0);
+                    for (let round = 1; round <= rounds; round++) {
+                        for (let j = 0; j < 16; j++) shifted[j] = sbox[block[(j + 4 * (j % 4)) % 16]];
+                        block.set(shifted);
+                        if (round !== rounds) {
+                            for (let col = 0; col < 16; col += 4) {
+                                const all = shifted[col] ^ shifted[col+1] ^ shifted[col+2] ^ shifted[col+3];
+                                for (let j = 0; j < 4; j++) {
+                                    block[col+j] ^= all ^ xtime(shifted[col+j] ^ shifted[col+(j+1)%4]);
+                                }
+                            }
+                        }
+                        for (let j = 0; j < 16; j++) block[j] ^= keys[round*16+j];
+                    }
+                    if (cbc) prev.set(block);
+                }
+                return out;
+            }
+
             function start({ script, metadata, request: action }) {
                 const on = (event, callback) => {
                     if (event === EVENT_NAMES.request && typeof callback === 'function') handler = callback;
@@ -172,7 +239,7 @@ enum LXJavaScript {
                     }).catch(fail);
                 };
                 const utils = Object.freeze({ buffer, crypto: Object.freeze({
-                    md5,
+                    md5, aesEncrypt,
                     randomBytes: size => random(new Uint8Array(Math.min(65536, size)))
                 }) });
                 const currentScriptInfo = Object.freeze({ ...metadata, rawScript: script });

@@ -1,7 +1,9 @@
+import CryptoKit
 import Combine
 import Foundation
 
 enum LXError: LocalizedError {
+    case invalidList, tooMany
     case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, dns, network, unavailableLyrics, busy
 
     static func networkFailure(_ error: Error) -> LXError? {
@@ -17,6 +19,8 @@ enum LXError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .invalidList: return "请检查脚本清单。仅支持公开 HTTPS 脚本链接。"
+        case .tooMany: return "最多保留 16 个脚本，请先移除不再使用的脚本。"
         case .invalidScript: return "请选择带 @name 头部的 LX 脚本，大小不超过 1 MB。"
         case .incompatible: return "音源未正确初始化，或未声明兼容的歌曲平台和音质。"
         case .unavailable: return "当前音源不支持这首歌的平台。"
@@ -110,18 +114,95 @@ struct LXDefinition: Codable {
     }
 }
 
+struct LXScript: Codable, Identifiable {
+    let id: UUID
+    var definition: LXDefinition
+    var enabled: Bool
+    let sourceURL: String?
+    let sha256: String
+
+    var name: String { definition.metadata["name"] ?? "LX" }
+    var version: String { definition.metadata["version"] ?? "未标版本" }
+
+    init(_ definition: LXDefinition, sourceURL: String?, replacing old: LXScript? = nil) {
+        self.id = old?.id ?? UUID()
+        self.enabled = old?.enabled ?? true
+        self.definition = definition
+        self.sourceURL = sourceURL
+        sha256 = Self.digest(definition.script)
+    }
+
+    static func digest(_ script: String) -> String {
+        SHA256.hash(data: Data(script.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    var valid: Bool {
+        let types = definition.sources
+        return !types.isEmpty && types == LXDefinition.supported(types) &&
+            definition.metadata["name"] != nil && definition.script.utf8.count <= 1_048_576 &&
+            sha256 == Self.digest(definition.script)
+    }
+}
+
+struct LXManifest: Codable {
+    static let limit = 16
+    var scripts: [LXScript] = []
+    var subscription: String?
+
+    var sources: [String: [String]] {
+        var union = [String: [String]]()
+        for script in scripts where script.enabled {
+            for (key, types) in script.definition.sources {
+                for type in types where !(union[key]?.contains(type) ?? false) { union[key, default: []].append(type) }
+            }
+        }
+        return union
+    }
+
+    // A music.json catalog is never interpreted as a script subscription.
+    static func links(_ text: String) throws -> [String]? {
+        let data = Data(SourceConfig.body(text).json.utf8)
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        let object = json as? [String: Any]
+        if object?["lines"] != nil { return nil }
+        guard let items = (object?["scripts"] ?? object?["sources"] ?? json) as? [Any] else { return nil }
+        var seen = Set<String>(), urls = [String]()
+        for item in items {
+            let row = item as? [String: Any]
+            let address = (item as? String) ?? (row?["url"] as? String) ?? (row?["scriptUrl"] as? String)
+            if object?["sources"] != nil, address == nil { continue }
+            guard let value = address,
+                  let url = try? LXTransport.parsedURL(value),
+                  object?["scripts"] != nil || url.pathExtension.lowercased() == "js" else { throw LXError.invalidList }
+            if seen.insert(value).inserted { urls.append(value) }
+            guard urls.count <= limit else { throw LXError.tooMany }
+        }
+        guard !urls.isEmpty else { throw LXError.invalidList }
+        return urls
+    }
+}
+
+struct LXReview: Identifiable {
+    let script: LXScript
+    let previous: LXScript?
+    var id: UUID { script.id }
+    var changed: Bool { previous?.sha256 != script.sha256 || previous?.version != script.version }
+}
+
 @MainActor
 final class LXSource: ObservableObject {
-    @Published private(set) var name: String?
-    @Published private(set) var sources: [String: [String]] = [:]
+    @Published private(set) var manifest = LXManifest()
+    var scripts: [LXScript] { manifest.scripts }
+    var name: String? { scripts.first(where: \.enabled)?.name }
+    var sources: [String: [String]] { manifest.sources }
 
     private let file: URL
     private let timeout: Duration
     private let transport: LXTransport
-    private var definition: LXDefinition?
-    private var session = LXWebSession()
+    private var sessions: [UUID: LXWebSession] = [:]
     private var pendingInstall: LXInvocation?
     private var active: [UUID: LXInvocation] = [:]
+    private var generation = UUID()
 
     convenience init() {
         self.init(directory: URL.applicationSupportDirectory.appending(path: "BearMusic/LX"))
@@ -131,81 +212,225 @@ final class LXSource: ObservableObject {
         self.file = directory.appending(path: "source.json")
         self.timeout = timeout
         self.transport = transport
-        // Restore the validated manifest only. Reopening the app never executes an installed script.
-        if let data = try? Data(contentsOf: file), data.count <= 7 * 1_048_576,
-           let stored = try? JSONDecoder().decode(LXDefinition.self, from: data),
-           !stored.sources.isEmpty, stored.sources == LXDefinition.supported(stored.sources),
-           stored.metadata["name"] != nil, stored.script.utf8.count <= 1_048_576 {
-            definition = stored
-            name = stored.metadata["name"]
-            sources = stored.sources
+        // Migrate in memory. Persist on the first successful change, without running any code.
+        guard let data = try? Data(contentsOf: file), data.count <= LXManifest.limit * 7 * 1_048_576 else { return }
+        let decoder = JSONDecoder()
+        if let saved = try? decoder.decode(LXManifest.self, from: data),
+           saved.scripts.count <= LXManifest.limit, Set(saved.scripts.map(\.id)).count == saved.scripts.count,
+           saved.scripts.allSatisfy(\.valid) {
+            manifest = saved
+        } else if let legacy = try? decoder.decode(LXDefinition.self, from: data) {
+            let migrated = LXScript(legacy, sourceURL: nil)
+            if migrated.valid { manifest.scripts = [migrated] }
         }
     }
 
-    func install(_ script: String) async throws {
-        try Task.checkCancellation()
-        var candidate = try LXDefinition(script: script)
-        pendingInstall?.cancel()
-        let candidateSession = LXWebSession()
-        let job = LXInvocation(timeout: timeout, transport: transport, session: candidateSession)
-        pendingInstall = job
-        defer { if pendingInstall === job { pendingInstall = nil } }
-        let result = try await job.run(candidate, request: nil)
-        try Task.checkCancellation()
-        guard pendingInstall === job else { throw CancellationError() }
-        guard case .ready(let declared) = result, !declared.isEmpty else { throw LXError.incompatible }
-        candidate.sources = declared
+    func preview(_ text: String, from link: String?) throws -> LXReview {
+        if let link { _ = try LXTransport.parsedURL(link) }
+        let definition = try LXDefinition(script: text)
+        let previous = scripts.first {
+            if let link { return $0.sourceURL == link }
+            return $0.sourceURL == nil && $0.name == definition.metadata["name"]
+        }
+        return LXReview(script: LXScript(definition, sourceURL: link, replacing: previous), previous: previous)
+    }
 
+    func fetch(_ link: String) async throws -> String {
+        let response = try await transport.perform(LXRequest(url: link, method: "GET", headers: [:], body: nil, timeout: 10_000))
+        try Task.checkCancellation()
+        guard (200...299).contains(response.statusCode) else { throw LXError.network }
+        return response.body
+    }
+
+    func reviews(for links: [String]) async throws -> (items: [LXReview], failed: [String]) {
+        var items = [LXReview](), failed = [String]()
+        for link in links {
+            try Task.checkCancellation()
+            do {
+                let text = try await fetch(link)
+                items.append(try preview(text, from: link))
+            } catch {
+                try Task.checkCancellation()
+                failed.append(URL(string: link)?.host ?? "无效地址")
+            }
+        }
+        return (items, failed)
+    }
+
+    func install(_ script: String, from link: String? = nil) async throws {
+        let item = try preview(script, from: link)
+        try await install([item], subscription: nil)
+    }
+
+    // The exact bytes shown to the user are validated and committed as a single transaction.
+    func install(_ items: [LXReview], subscription: String?) async throws {
+        try Task.checkCancellation()
+        if let subscription { _ = try LXTransport.parsedURL(subscription) }
+        var next = manifest
+        if let subscription { next.subscription = subscription }
+        guard scripts.count + items.filter({ $0.previous == nil }).count <= LXManifest.limit else { throw LXError.tooMany }
+        // A second settings window must not overwrite a newer receipt with a stale review.
+        for item in items {
+            let existing = scripts.first { $0.id == item.id }
+            guard item.previous?.sha256 == existing?.sha256 else { throw LXError.invalidList }
+        }
+        var nextSessions = sessions
+        pendingInstall?.cancel()
+        let token = generation
+        for item in items where item.changed {
+            try Task.checkCancellation()
+            var candidate = item.script
+            let candidateSession = LXWebSession()
+            let job = LXInvocation(timeout: timeout, transport: transport, session: candidateSession)
+            pendingInstall = job
+            defer { if pendingInstall === job { pendingInstall = nil } }
+            let result = try await job.run(candidate.definition, request: nil)
+            try Task.checkCancellation()
+            guard pendingInstall === job, token == generation else { throw CancellationError() }
+            guard case .ready(let declared) = result, !declared.isEmpty else { throw LXError.incompatible }
+            candidate.definition.sources = declared
+            nextSessions[candidate.id] = candidateSession
+            if let index = next.scripts.firstIndex(where: { $0.id == candidate.id }) {
+                candidate.enabled = next.scripts[index].enabled
+                next.scripts[index] = candidate
+            } else {
+                next.scripts.append(candidate)
+            }
+        }
+        try Task.checkCancellation()
+        try save(next)
+        sessions = nextSessions
+    }
+
+    func edit(_ id: UUID, enabled: Bool? = nil, move: Int = 0, remove: Bool = false) throws {
+        var next = manifest
+        guard let index = scripts.firstIndex(where: { $0.id == id }) else { return }
+        if remove {
+            next.scripts.remove(at: index)
+        } else if let enabled {
+            next.scripts[index].enabled = enabled
+        } else if next.scripts.indices.contains(index + move) {
+            next.scripts.swapAt(index, index + move)
+        }
+        try save(next)
+        if remove || enabled == false { sessions[id] = nil }
+    }
+
+    func remove() {
+        do {
+            try save(LXManifest())
+            sessions.removeAll()
+        } catch { return }
+    }
+
+    private func save(_ next: LXManifest) throws {
         var folder = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try folder.setResourceValues(flags)
-        try JSONEncoder().encode(candidate).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        cancelActive()
-        session = candidateSession
-        definition = candidate
-        name = candidate.metadata["name"]
-        sources = declared
-    }
-
-    func remove() {
+        try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        generation = UUID()
         pendingInstall?.cancel()
         pendingInstall = nil
-        cancelActive()
-        session = LXWebSession()
-        try? FileManager.default.removeItem(at: file)
-        definition = nil
-        name = nil
-        sources = [:]
+        for job in active.values { job.cancel() }
+        active.removeAll()
+        manifest = next
     }
 
     func resolve(_ track: Track, quality: String) async throws -> URL {
-        guard case .audio(let url) = try await perform(track, quality: quality) else { throw LXError.failed }
-        return url
+        try await resolveVerified(track, qualities: [quality], verify: { $0 }).url
+    }
+
+    func resolveVerified(_ track: Track, qualities: [String], verify: @MainActor (URL) async -> URL?,
+                         status: (Int) -> Void = { _ in }) async throws -> (url: URL, quality: String, name: String) {
+        guard let platform = track.online?.source else { throw LXError.unavailable }
+        var failure: Error = sources[platform] == nil ? LXError.unavailable : LXError.quality
+        let token = generation
+        for item in scripts where item.enabled {
+            guard let types = item.definition.sources[platform] else { continue }
+            for quality in qualities where types.contains(quality) {
+                do {
+                    let output = try await perform(item, track, quality: quality, status: status)
+                    guard case .audio(let url) = output, let actual = await verify(url) else { throw LXError.failed }
+                    try Task.checkCancellation()
+                    guard token == generation else { throw CancellationError() }
+                    return (actual, quality, item.name)
+                } catch {
+                    try Task.checkCancellation()
+                    guard token == generation, !(error is CancellationError) else { throw CancellationError() }
+                    failure = error
+                    if error as? LXError == .timeout { break }
+                }
+            }
+        }
+        throw failure
     }
 
     func lyrics(_ track: Track) async throws -> String {
-        guard case .lyrics(let text) = try await perform(track, quality: nil) else { throw LXError.unavailableLyrics }
-        return text
+        guard let platform = track.online?.source else { throw LXError.unavailable }
+        var failure: Error = LXError.unavailable
+        for item in scripts where item.enabled && item.definition.sources[platform] != nil {
+            do {
+                let output = try await perform(item, track, quality: nil)
+                guard case .lyrics(let text) = output, Lyrics(text).hasSynchronizedText else { throw LXError.unavailableLyrics }
+                return text
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                failure = error
+            }
+        }
+        throw failure
     }
 
-    private func perform(_ track: Track, quality: String?) async throws -> LXOutput {
-        guard let definition else { throw LXError.unavailable }
-        let request = try definition.request(for: track, quality: quality)
+    // Explicitly exercise this platform only. Bypass cloud matches and the playback cache.
+    func diagnose(_ platform: String) async throws -> String {
+        guard sources[platform] != nil else { return "无脚本支持" }
+        let start = ProcessInfo.processInfo.systemUptime
+        var http: Int?
+        var network: LXError?
+        do {
+            guard let sample = try await CatalogSearch.search("晴天", source: platform).first else {
+                return "目录未找到测试曲目"
+            }
+            let hit = try await resolveVerified(sample, qualities: ["128k", "320k", "flac", "flac24bit"], verify: { url in
+                await PlaybackResolver.probe(url, status: { http = $0 }, report: { network = LXError.networkFailure($0) })
+            }, status: { http = $0 })
+            let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            return "可用 · \(hit.name) · \(ms) ms"
+        } catch {
+            try Task.checkCancellation()
+            if let http {
+                switch http {
+                case 408, 504: return "请求超时（\(http)）"
+                case 429: return "请求限流（429）"
+                case 404: return "资源不存在（404）"
+                default: return "请求失败（HTTP \(http)）"
+                }
+            }
+            if let problem = network ?? LXError.networkFailure(error) { return problem.localizedDescription }
+            if error is LXError || error is CatalogSearch.Failure { return error.localizedDescription }
+            return "网络错误，请检查连接"
+        }
+    }
+
+    private func perform(_ item: LXScript, _ track: Track, quality: String?, status: (Int) -> Void = { _ in }) async throws -> LXOutput {
+        try Task.checkCancellation()
+        let request = try item.definition.request(for: track, quality: quality)
         guard active.count < 4 else { throw LXError.busy }
         let id = UUID()
+        let session = sessions[item.id] ?? LXWebSession()
+        sessions[item.id] = session
         let job = LXInvocation(timeout: timeout, transport: transport, session: session)
         active[id] = job
-        defer { active[id] = nil }
-        let result = try await job.run(definition, request: request)
+        defer {
+            active[id] = nil
+            if let code = job.failureStatus { status(code) }
+        }
+        let result = try await job.run(item.definition, request: request)
         try Task.checkCancellation()
         guard active[id] != nil else { throw CancellationError() }
         return result
-    }
-
-    private func cancelActive() {
-        for job in active.values { job.cancel() }
-        active.removeAll()
     }
 }

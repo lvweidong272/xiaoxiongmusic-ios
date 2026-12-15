@@ -12,26 +12,29 @@ struct SourceSettingsView: View {
     @State private var activity: Activity?
     @State private var work: Task<Void, Never>?
     @State private var usage: Double?
+    @State private var diagnostics: [String: String] = [:]
     @FocusState private var addressFocused: Bool
 
-    private enum DestructiveAction { case clear, remove }
+    private enum DestructiveAction: Equatable { case clear, remove(UUID) }
     private enum Activity: String {
         case reading = "正在读取文件"
         case fetching = "正在下载配置"
         case installing = "正在验证音源"
         case testing = "正在测试线路"
         case updating = "正在检查更新"
+        case probing = "正在逐路检查脚本与音频"
         case clearing = "正在清理缓存"
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 25) {
-                overview
-                importSection
-                endpointSection
-                lineSection
                 playbackSection
+                scriptsSection
+                importSection
+                overview
+                lineSection
+                endpointSection
                 cacheSection
             }
             .padding(.horizontal, MusicStyle.gutter)
@@ -39,7 +42,7 @@ struct SourceSettingsView: View {
             .disabled(activity != nil)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .safeAreaInset(edge: .top, spacing: 0) {
             if let activity {
                 HStack(spacing: 13) {
@@ -60,7 +63,7 @@ struct SourceSettingsView: View {
             case .success(let url):
                 run(.reading) {
                     let text = try await SourceImport.read(url)
-                    try review(text, from: nil)
+                    try await review(text, from: nil)
                 }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled { store.message = "无法打开所选文件，请重新选择。" }
@@ -94,9 +97,8 @@ struct SourceSettingsView: View {
                         await store.clearAudioCache()
                         usage = await AudioCache.shared.sizeMB()
                     }
-                case .remove:
-                    store.lx.remove()
-                    store.sourceChanged()
+                case .remove(let id):
+                    editScript { try store.lx.edit(id, remove: true) }
                 }
             }
             Button("取消", role: .cancel) {}
@@ -121,54 +123,85 @@ struct SourceSettingsView: View {
     }
 
     private var overview: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 24))
-                    .foregroundStyle(Color.paper)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(store.settings.title).font(.headline).lineLimit(2)
-                    Text("版本 \(store.settings.version) · \(store.settings.active.count) 条线路已开启")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            if let subscription = store.settings.subscription, let host = URL(string: subscription)?.host {
-                Label(host, systemImage: "link").font(.footnote).lineLimit(1).truncationMode(.middle)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(store.settings.subscription == nil ? "本地配置" : "订阅配置").font(.subheadline.weight(.semibold))
-                    if let date = store.settings.lastCheck {
-                        Text(date, format: .dateTime.month().day().hour().minute())
+        VStack(alignment: .leading, spacing: 10) {
+            heading("目录订阅")
+            card {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(store.settings.title).lineLimit(1)
+                        Text("版本 \(store.settings.version) · 已启用 \(store.settings.active.count) 条线路")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button(store.settings.subscription == nil ? "检查更新" : "刷新订阅") {
+                        run(.updating) {
+                            let summary = try await store.checkUpdates()
+                            try Task.checkCancellation()
+                            store.message = summary
+                        }
+                    }.font(.subheadline)
+                }.frame(minHeight: 52)
+                if let subscription = store.settings.subscription, let host = URL(string: subscription)?.host {
+                    note(host)
                 }
-                Spacer()
-                Button {
-                    run(.updating) {
-                        let summary = try await store.checkUpdates()
-                        try Task.checkCancellation()
-                        store.message = summary
-                    }
-                } label: {
-                    Label(store.settings.subscription == nil ? "检查更新" : "刷新订阅", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .font(.subheadline.weight(.medium))
             }
-            MusicStyle.divider
-            SourceScriptSummary(lx: store.lx) { confirm = .remove }
         }
-        .padding(18)
-        .charcoalCard()
+    }
+
+    private var scriptsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            heading("音源与脚本")
+            SourceScriptList(lx: store.lx, edit: { id, enabled, move in
+                editScript { try store.lx.edit(id, enabled: enabled, move: move) }
+            }, remove: { confirm = .remove($0) }, check: checkScripts, synchronize: { link in
+                address = link
+                download()
+            }, probe: probeScripts, diagnostics: diagnostics)
+            note("按从上到下的顺序尝试已开启的脚本。实测使用「晴天」检查各平台的取音和音频开头。")
+        }
+    }
+
+    private func editScript(_ operation: () throws -> Void) {
+        do {
+            try operation()
+            diagnostics = [:]
+            store.sourceChanged()
+        } catch { store.message = "脚本设置保存失败，请检查设备空间。" }
+    }
+
+    private func probeScripts() {
+        diagnostics = [:]
+        run(.probing) {
+            let active = Set(store.settings.active.map(\.id))
+            for key in ["kw", "kg", "wy", "tx", "qs"] {
+                try Task.checkCancellation()
+                guard active.contains(key) else { diagnostics[key] = "线路未开启"; continue }
+                diagnostics[key] = "检查中…"
+                let result = try await store.lx.diagnose(key)
+                try Task.checkCancellation()
+                diagnostics[key] = result
+            }
+        }
+    }
+
+    private func checkScripts() {
+        run(.updating) {
+            let links = store.lx.scripts.compactMap(\.sourceURL)
+            let batch = try await store.lx.reviews(for: links)
+            try Task.checkCancellation()
+            let changes = batch.items.filter(\.changed)
+            guard !changes.isEmpty else {
+                store.message = batch.failed.isEmpty ? "所有链接脚本均已是最新版本。" : "部分链接检查失败。其余脚本没有更新。"
+                return
+            }
+            pending = SourceImport(reviews: changes, subscription: nil, failed: batch.failed)
+        }
     }
 
     private var importSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            heading("音源链接", "link")
-            note("粘贴公开的 HTTPS 链接，支持 JSON 线路配置或 LX 脚本。读取后会先显示预览。")
+            heading("音源链接")
+            note("粘贴 HTTPS 链接，可预览 LX 脚本、脚本合集或 music.json 目录。")
             HStack(spacing: 10) {
                 TextField("https://…", text: $address)
                     .focused($addressFocused)
@@ -184,7 +217,7 @@ struct SourceSettingsView: View {
                     .foregroundStyle(Color.black)
                     .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            note("导入 JSON 后会保存订阅地址。请勿粘贴密码或登录凭据。脚本仅在确认信任后运行。")
+            note("请勿粘贴密码或登录凭据。脚本仅在确认信任后运行。")
             Button {
                 addressFocused = false
                 showingFiles = true
@@ -247,7 +280,7 @@ struct SourceSettingsView: View {
     private var lineSection: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                heading("搜索线路", "antenna.radiowaves.left.and.right")
+                heading("搜索线路")
                 Spacer()
                 Button {
                     run(.testing) { await store.checkLines() }
@@ -259,7 +292,6 @@ struct SourceSettingsView: View {
             }
             card {
                 ForEach(availableLines) { line in
-                    if line.id != availableLines.first?.id { MusicStyle.divider }
                     SourceLineRow(line: line, lx: store.lx, hasEndpoint: store.settings.endpointSources.contains(line.id),
                                   status: store.lineStatus[line.id],
                                   enabled: lineBinding(line))
@@ -274,9 +306,13 @@ struct SourceSettingsView: View {
     }
 
     private var playbackSection: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            heading("播放偏好", "slider.horizontal.3")
-            card {
+        VStack(alignment: .leading, spacing: 10) {
+            heading("播放设置")
+            VStack(spacing: 0) {
+                Toggle("显示音频波形", isOn: binding(\.showWaveform)).frame(minHeight: 52)
+                Toggle("打开应用时自动播放", isOn: binding(\.autoplay)).frame(minHeight: 52)
+                Toggle("智能预加载", isOn: binding(\.preload)).frame(minHeight: 52)
+                Toggle("自动补全歌曲信息", isOn: binding(\.repair)).frame(minHeight: 52)
                 HStack {
                     Text("默认音质")
                     Spacer()
@@ -285,28 +321,20 @@ struct SourceSettingsView: View {
                             Text(qualityTitle(option)).tag(option)
                         }
                     }
-                    .labelsHidden()
-                    .accessibilityLabel("默认音质")
-                }
-                note(store.settings.quality == .auto
-                     ? "自动模式优先高品质，网络受限时改用标准音质。"
-                     : "按所选音质优先播放，提供方没有该音质时尝试较低音质。")
-                note("音质选项用于支持分级的音源。固定直链显示「源端音质」，无法强制提高码率。")
-                MusicStyle.divider
-                Toggle("智能预加载", isOn: binding(\.preload))
-                    .tint(.sodaMint)
-                note("先保证当前歌曲播放，再准备下一首。低数据模式或离线时只预加载本地和已缓存歌曲。")
-                MusicStyle.divider
-                Toggle("自动补全歌曲信息", isOn: binding(\.repair))
-                    .tint(.sodaMint)
-                note("允许使用歌名、歌手等信息向在线服务查询缺失的歌曲资料。")
+                    .labelsHidden().tint(.paper).accessibilityLabel("默认音质")
+                }.frame(minHeight: 52)
             }
+            .font(.system(size: 16))
+            .tint(.sodaMint)
+            .padding(.horizontal, 16)
+            .charcoalCard()
+            note("自动音质会根据网络情况调整。开启资料补全后，会用歌名和歌手在线查找歌词与封面。")
         }
     }
 
     private var cacheSection: some View {
         VStack(alignment: .leading, spacing: 11) {
-            heading("临时缓存", "internaldrive")
+            heading("临时缓存")
             card {
                 HStack {
                     Text("缓存上限")
@@ -386,12 +414,8 @@ struct SourceSettingsView: View {
         }
     }
 
-    private func heading(_ text: String, _ icon: String) -> some View {
-        Label {
-            Text(text).font(.headline)
-        } icon: {
-            Image(systemName: icon).foregroundStyle(Color.muted)
-        }
+    private func heading(_ text: String) -> some View {
+        Text(text).font(.system(size: 14)).foregroundStyle(Color.muted)
     }
 
     private func note(_ text: String) -> some View {
@@ -399,8 +423,9 @@ struct SourceSettingsView: View {
     }
 
     private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 13, content: content)
-            .padding(16)
+        VStack(alignment: .leading, spacing: 5, content: content)
+            .font(.system(size: 16))
+            .padding(.horizontal, 16).padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .charcoalCard()
     }
@@ -410,25 +435,34 @@ struct SourceSettingsView: View {
         guard !link.isEmpty else { return }
         addressFocused = false
         run(.fetching) {
-            let request = LXRequest(url: link, method: "GET", headers: [:], body: nil, timeout: 10_000)
-            let response = try await LXTransport.live.perform(request)
-            try Task.checkCancellation()
-            guard (200..<300).contains(response.statusCode) else { throw SourceImport.Failure.unavailable }
-            try review(response.body, from: link)
+            let text = try await store.lx.fetch(link)
+            try await review(text, from: link)
             address = ""
         }
     }
 
-    private func review(_ text: String, from link: String?) throws {
+    private func review(_ text: String, from link: String?) async throws {
         try Task.checkCancellation()
-        pending = try SourceImport(text: text, link: link, settings: store.settings)
+        guard text.utf8.count <= 1_048_576 else { throw SourceConfig.Issue.tooLarge }
+        if let links = try LXManifest.links(text) {
+            let batch = try await store.lx.reviews(for: links)
+            try Task.checkCancellation()
+            guard !batch.items.isEmpty else { throw SourceImport.Failure.unavailable }
+            pending = SourceImport(reviews: batch.items, subscription: link, failed: batch.failed)
+        } else if (try? JSONSerialization.jsonObject(with: Data(SourceConfig.body(text).json.utf8))) != nil {
+            pending = try SourceImport(text: text, link: link, settings: store.settings)
+        } else {
+            let item = try store.lx.preview(text, from: link)
+            pending = SourceImport(reviews: [item], subscription: nil, failed: [])
+        }
     }
 
     private func install(_ item: SourceImport) {
         run(.installing) {
             switch item.kind {
             case .script:
-                try await store.lx.install(item.text)
+                try await store.lx.install(item.reviews, subscription: item.link)
+                diagnostics = [:]
                 store.sourceChanged()
             case .config:
                 try store.installConfig(item.text, from: item.link)
@@ -464,27 +498,74 @@ struct SourceSettingsView: View {
 
     private func cancel() {
         work?.cancel()
+        diagnostics = diagnostics.filter { $0.value != "检查中…" }
         work = nil
         activity = nil
     }
 }
 
-private struct SourceScriptSummary: View {
+private struct SourceScriptList: View {
     @ObservedObject var lx: LXSource
-    let remove: () -> Void
+    let edit: (UUID, Bool?, Int) -> Void
+    let remove: (UUID) -> Void
+    let check: () -> Void
+    let synchronize: (String) -> Void
+    let probe: () -> Void
+    let diagnostics: [String: String]
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "curlybraces").foregroundStyle(Color.muted).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(lx.name ?? "未安装 LX 脚本").font(.subheadline.weight(.semibold)).lineLimit(2)
-                Text(lx.name == nil ? "可导入自行信任的 JS 音源" : "脚本支持 \(lx.sources.count) 个平台")
-                    .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            if lx.scripts.isEmpty {
+                Text("尚未安装 LX 脚本").foregroundStyle(.secondary).frame(minHeight: 52)
             }
-            Spacer(minLength: 0)
-            if lx.name != nil {
-                Button("移除", role: .destructive, action: remove).font(.subheadline)
+            ForEach(lx.scripts) { item in
+                HStack(spacing: 8) {
+                    Toggle(isOn: Binding(get: { item.enabled }, set: { edit(item.id, $0, 0) })) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.name).lineLimit(1)
+                            Text(item.version + " · " + item.definition.sources.keys.sorted().joined(separator: " / "))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }.tint(.sodaMint)
+                    Menu {
+                        Button("提高优先级", systemImage: "arrow.up") { edit(item.id, nil, -1) }
+                            .disabled(item.id == lx.scripts.first?.id)
+                        Button("降低优先级", systemImage: "arrow.down") { edit(item.id, nil, 1) }
+                            .disabled(item.id == lx.scripts.last?.id)
+                        Button("移除脚本", systemImage: "trash", role: .destructive) { remove(item.id) }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 40, height: 44).contentShape(Rectangle())
+                    }.accessibilityLabel("管理\(item.name)")
+                }.frame(minHeight: 56)
             }
+            if let link = lx.manifest.subscription {
+                action("同步合集 · " + (URL(string: link)?.host ?? ""), perform: { synchronize(link) })
+            }
+            action("检查脚本更新", perform: check)
+                .disabled(!lx.scripts.contains(where: { $0.sourceURL != nil }))
+            action("实测当前脚本", perform: probe)
+            ForEach(["kw", "kg", "wy", "tx", "qs"], id: \.self) { id in
+                if let result = diagnostics[id] {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(id.uppercased()).font(.caption.monospaced()).frame(width: 28, alignment: .leading)
+                        Text(result).font(.footnote)
+                            .foregroundStyle(result.hasPrefix("可用") ? Color.sodaMint : Color.secondary)
+                    }.padding(.vertical, 7)
+                }
+            }
+        }
+        .font(.system(size: 16))
+        .padding(.horizontal, 16).padding(.vertical, 3)
+        .charcoalCard()
+    }
+
+    private func action(_ title: String, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            HStack {
+                Text(title).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.25))
+            }.frame(minHeight: 52).contentShape(Rectangle())
         }
     }
 }
@@ -512,7 +593,7 @@ private struct SourceLineRow: View {
     var body: some View {
         Toggle(isOn: $enabled) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(line.name).font(.body.weight(.medium)).lineLimit(2)
+                Text(line.name).font(.system(size: 16)).lineLimit(2)
                     .foregroundStyle(enabled ? Color.white : .white.opacity(0.66))
                 if hasEndpoint {
                     Text("\(provider) · 已配置取音接口").font(.caption).foregroundStyle(Color.paper)
@@ -531,6 +612,7 @@ private struct SourceLineRow: View {
                 }
             }
         }
+        .frame(minHeight: 52)
         .tint(.sodaMint)
         .sensoryFeedback(.selection, trigger: enabled)
     }
@@ -558,22 +640,28 @@ private struct SourceImport: Identifiable, Hashable {
     let name: String
     let detail: String
 
+    let reviews: [LXReview]
+    let failed: [String]
+
     init(text: String, link: String?, settings: SourceConfig) throws {
-        guard text.utf8.count <= 1_048_576 else { throw SourceConfig.Issue.tooLarge }
+        let config = try settings.importing(text, from: link, keepSwitches: false)
         self.text = text
         self.link = link
-        let body = SourceConfig.body(text)
-        if (try? JSONSerialization.jsonObject(with: Data(body.json.utf8))) != nil {
-            let config = try settings.importing(text, from: link, keepSwitches: false)
-            kind = .config
-            name = config.title
-            detail = "版本 \(config.version) · \(config.lines.count) 条线路"
-        } else {
-            let script = try LXDefinition(script: text)
-            kind = .script
-            name = script.metadata["name"] ?? "LX 脚本"
-            detail = [script.metadata["author"], script.metadata["version"]].compactMap { $0 }.joined(separator: " · ")
-        }
+        kind = .config
+        name = config.title
+        detail = "版本 \(config.version) · \(config.lines.count) 条线路"
+        reviews = []
+        failed = []
+    }
+
+    init(reviews: [LXReview], subscription: String?, failed: [String]) {
+        self.reviews = reviews
+        self.failed = failed
+        text = ""
+        link = subscription
+        kind = .script
+        name = subscription == nil ? "LX 脚本" : "脚本合集"
+        detail = "共 \(reviews.count) 个脚本 · \(reviews.filter(\.changed).count) 个新增或更新"
     }
 
     static func read(_ url: URL) async throws -> String {
@@ -605,12 +693,19 @@ private struct SourceImportReview: View {
                     .foregroundStyle(Color.paper)
                 Text(item.name).font(.title2.bold()).lineLimit(3)
                 if !item.detail.isEmpty { Text(item.detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(3) }
-                Label(item.link.flatMap { URL(string: $0)?.host } ?? "所选本地文件", systemImage: "doc.text")
-                    .lineLimit(2).truncationMode(.middle)
+                if let host = item.link.flatMap({ URL(string: $0)?.host }) {
+                    Label(host, systemImage: "link").lineLimit(2).truncationMode(.middle)
+                }
                 if item.kind == .script {
                     Text("确认后会立即运行脚本，并在请求播放地址或歌词时再次运行。脚本可以读取当前歌曲的公开资料，向第三方 HTTPS 服务发送请求。")
-                    Text("名称和作者由脚本自行声明。仅导入你信任的脚本，成功后会替换当前脚本。部分依赖特殊加密或登录的脚本无法使用。")
+                    Text("只安装你信任的脚本。来源和作者由脚本自行声明。更新保留原优先级和开关，新增脚本排在末尾。")
                         .foregroundStyle(.secondary)
+                    if !item.failed.isEmpty {
+                        Text("读取失败，将跳过：" + item.failed.joined(separator: "、")).foregroundStyle(.orange)
+                    }
+                    ForEach(item.reviews) { review in
+                        reviewRow(review)
+                    }
                 } else {
                     Text("将替换当前线路配置，保留已安装的 LX 脚本。该配置不提供账号、会员或额外播放权限。")
                     Text(item.link == nil ? "导入本地配置会取消当前链接订阅。" : "该链接会保存为订阅地址。刷新订阅时会重新下载线路配置。")
@@ -622,16 +717,32 @@ private struct SourceImportReview: View {
         }
         .safeAreaInset(edge: .bottom) {
             Button(action: install) {
-                Text(item.kind == .script ? "我信任此脚本，运行并安装" : "确认导入配置")
+                Text(item.kind == .script ? "确认信任并安装或同步" : "确认导入配置")
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 7)
             }
             .buttonStyle(.borderedProminent)
             .foregroundStyle(Color.black)
             .padding()
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .navigationTitle(item.kind == .script ? "确认脚本来源" : "检查线路配置")
         .navigationBarTitleDisplayMode(.inline)
         .tint(.paper)
+    }
+
+    private func reviewRow(_ review: LXReview) -> some View {
+        let script = review.script
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(script.name).font(.system(size: 16, weight: .medium))
+            Text(script.sourceURL.flatMap { URL(string: $0) }.map { ($0.host ?? "") + $0.path } ?? "本地文件")
+                .font(.footnote).textSelection(.enabled)
+            if let old = review.previous {
+                Text(review.changed ? "更新 · \(old.version) → \(script.version)" : "已是最新 · \(script.version)")
+                Text("旧 SHA-256 · \(old.sha256)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+            } else { Text("新增 · \(script.version)") }
+            Text("SHA-256 · \(script.sha256)").font(.caption2.monospaced()).textSelection(.enabled)
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading).padding(14).charcoalCard()
     }
 }

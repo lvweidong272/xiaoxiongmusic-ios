@@ -93,7 +93,7 @@ struct SongInfoView: View {
             }
             .padding(20)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("歌曲资料")
         .navigationBarTitleDisplayMode(.inline)

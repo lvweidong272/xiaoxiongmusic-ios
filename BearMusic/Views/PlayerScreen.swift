@@ -39,37 +39,42 @@ struct PlayerScreen: View {
         GeometryReader { geo in
             let height = geo.size.height
             let width = geo.size.width
-            let inset: CGFloat = width < 370 ? 16 : 24
-            let compact = height < 730 || showingLyrics
-            let showCaption = !showingLyrics || failure != nil
+            let inset: CGFloat = width < 390 ? 18 : 20
+            let compact = height < 730
             let wide = width > height && width >= 540
             VStack(spacing: 0) {
-                header.frame(height: 48)
-                if let track {
+                if let track, showingLyrics {
+                    lyricHeader(track)
+                    LyricsView(track: track, lyrics: store.lyrics, time: elapsed,
+                               seek: { seek($0, for: track.id) }, returnToCover: toggleLyrics)
+                        .id(track.id)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 38)))
+                } else if let track {
+                    header.frame(height: 48)
                     if wide {
-                        let side = min(max(115, height - (showCaption ? 112 : 60)), width * 0.39, width - inset * 2 - 294)
+                        let side = min(max(100, height - 108), width * 0.39, width - inset * 2 - 294)
                         HStack(spacing: 22) {
                             VStack(spacing: 6) {
-                                stage(track, side: side).frame(width: side, height: side)
-                                if showCaption { caption(track).frame(width: side, height: 46, alignment: .leading) }
+                                stage(track, side: side)
+                                caption(track).frame(width: side, height: 46, alignment: .leading)
                             }
                             VStack(spacing: 0) {
                                 playbackTools(track, compact: true)
-                                dock(compact: true).frame(height: 60)
+                                dock(compact: true).frame(height: 54)
                             }
                         }.frame(maxHeight: .infinity)
                     } else {
-                        let side = max(1, min(width * 0.80, max(100, height - (compact ? 366 : 438))))
+                        let reserved: CGFloat = (compact ? 315 : 360) + (store.settings.showWaveform ? 26 : 0)
+                        let side = min(width - inset * 2, max(95, height - reserved))
                         Spacer(minLength: 4)
                         stage(track, side: side)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: showingLyrics ? max(110, height - (showCaption ? 346 : 300)) : side)
-                        Spacer(minLength: 6)
-                        if showCaption { caption(track).frame(height: compact ? 46 : 60, alignment: .center) }
+                        Spacer(minLength: 10)
+                        caption(track).frame(height: compact ? 46 : 60, alignment: .leading)
                         playbackTools(track, compact: compact)
-                        dock(compact: compact).frame(height: compact ? 60 : 72)
+                        dock(compact: compact).frame(height: compact ? 56 : 62)
                     }
                 } else {
+                    header.frame(height: 48)
                     emptyLibrary
                     dock(compact: compact).frame(height: compact ? 60 : 72)
                 }
@@ -170,7 +175,6 @@ struct PlayerScreen: View {
         if let track, let palette {
             let revision = store.artworkRevision
             PlayerAtmosphere(palette: palette, playing: active && player.isPlaying && store.path.isEmpty)
-                .overlay(Color.black.opacity(showingLyrics ? 0.29 : 0))
                 .allowsHitTesting(false)
                 .task(id: "\(track.id)-\(revision)") {
                     let value = await PlayerArtworkCache.shared.artwork(for: track, revision: revision)
@@ -206,13 +210,12 @@ struct PlayerScreen: View {
         Spacer(minLength: 3)
         details(track, compact: compact).frame(height: compact ? 60 : 70)
         actions(track).frame(height: compact ? 44 : 50)
-        WaveformView(samples: active ? player.waveform : [],
+        WaveformView(samples: active && store.settings.showWaveform ? player.waveform : [], waveform: store.settings.showWaveform,
                      duration: active && player.duration > 0 ? player.duration : track.duration,
                      time: elapsed, preview: $preview, seek: { seek($0, for: track.id) })
-            .frame(height: compact ? 66 : 76)
+            .frame(height: store.settings.showWaveform ? (compact ? 66 : 76) : 44)
             .disabled(!active)
             .id(track.id)
-        Spacer(minLength: 3)
     }
 
     private var header: some View {
@@ -237,21 +240,41 @@ struct PlayerScreen: View {
         }
     }
 
-    private func stage(_ track: Track, side: CGFloat) -> some View {
-        ZStack {
-            if showingLyrics {
-                LyricsView(track: track, lyrics: store.lyrics, time: preview ?? elapsed,
-                           seek: { seek($0, for: track.id) }, returnToCover: toggleLyrics)
-                    .id(track.id)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 38)))
-            } else {
-                PlayerCover(track: track, artwork: currentArt,
-                            palette: palette ?? .fallback(for: track.id), playing: active && player.isPlaying,
-                            side: side, direction: previousSelection == track.id ? .previous : .next,
-                            showLyrics: toggleLyrics, changeSong: changeSong)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
+    private func lyricHeader(_ track: Track) -> some View {
+        VStack(spacing: 4) {
+            HStack {
+                Button(action: toggleLyrics) {
+                    Image(systemName: "chevron.left").frame(width: 44, height: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("返回封面")
+                Spacer()
+                more(track)
+            }.font(.system(size: 19, weight: .medium))
+            HStack(spacing: 12) {
+                CoverImage(image: currentArt?.image, palette: palette ?? .fallback(for: track.id))
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(track.title).font(.system(size: 17, weight: .semibold))
+                    Text(track.artist.isEmpty ? "未知歌手" : track.artist)
+                        .font(.system(size: 14)).foregroundStyle(.white.opacity(0.58))
+                }.lineLimit(1)
+                Spacer()
+                Button { store.togglePlayback() } label: {
+                    Image(systemName: player.wantsPlayback ? "pause.fill" : "play.fill")
+                        .font(.system(size: 14)).frame(width: 36, height: 36)
+                        .background(.black.opacity(0.19), in: Circle())
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel(player.wantsPlayback ? "暂停" : "播放")
             }
         }
+    }
+
+    private func stage(_ track: Track, side: CGFloat) -> some View {
+        PlayerCover(track: track, artwork: currentArt,
+                    palette: palette ?? .fallback(for: track.id), playing: active && player.isPlaying,
+                    side: side, direction: previousSelection == track.id ? .previous : .next,
+                    showLyrics: toggleLyrics, changeSong: changeSong)
     }
 
     @ViewBuilder private func caption(_ track: Track) -> some View {
@@ -265,79 +288,77 @@ struct PlayerScreen: View {
             }.font(.subheadline.weight(.semibold))
         } else {
             Button { toggleLyrics() } label: {
-                VStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 6) {
                     if store.tuning {
                         Text("正在挑选下一组歌…").font(.headline)
+                    } else if !store.lyrics.plainLines.isEmpty {
+                        Text(store.lyrics.plainLines.prefix(2).joined(separator: "\n"))
+                            .font(.system(size: 17)).lineLimit(2).foregroundStyle(.white.opacity(0.64))
                     } else if store.lyrics.lines.isEmpty {
                         Text(store.resolving ? "正在寻找可播放的版本…" : "轻点查看歌词 · 上下滑动封面切歌")
                             .font(.subheadline).foregroundStyle(.white.opacity(0.76))
                     } else {
-                        let index = store.lyrics.index(at: preview ?? elapsed) ?? 0
+                        let offset = store.library.lyricOffsetSeconds(for: track)
+                        let index = store.lyrics.index(at: Lyrics.adjustedTime(preview ?? elapsed, offset: offset)) ?? 0
                         Text(store.lyrics.lines[index].text)
-                            .font(.system(size: 20, weight: .semibold))
+                            .font(.system(size: 17, weight: .medium))
                             .lineLimit(1).minimumScaleFactor(0.75)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.white.opacity(0.74))
                             .contentTransition(.interpolate)
                         if store.lyrics.lines.indices.contains(index + 1) {
                             Text(store.lyrics.lines[index + 1].text)
-                                .font(.system(size: 18, weight: .medium))
+                                .font(.system(size: 17))
                                 .foregroundStyle(Color.muted).lineLimit(1).minimumScaleFactor(0.75)
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .multilineTextAlignment(.leading)
                 .contentShape(Rectangle())
             }
         }
     }
 
     private func details(_ track: Track, compact: Bool) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                Button {
-                    store.path.append(.songInfo(track.id))
-                } label: {
-                    Text(track.title)
-                        .font(.system(size: compact ? 21 : 24, weight: .bold))
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .contentTransition(.opacity)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 7) {
+                Button { store.path.append(.songInfo(track.id)) } label: {
+                    Text(track.title).font(.system(size: compact ? 21 : 23, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.75).contentTransition(.opacity)
                 }
                 .accessibilityHint("查看歌曲资料、歌词与封面")
-                Button { search(track.artist) } label: {
-                    HStack(spacing: 5) {
-                        Text(track.artist.isEmpty ? "未知歌手" : track.artist).lineLimit(1)
-                        Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-                        if track.online != nil && store.downloadedLabel == nil && !store.playbackLabel.isEmpty {
-                            Text(store.switchingQuality ? "正在切换音质…" : store.playbackLabel).font(.caption).lineLimit(1)
-                                .foregroundStyle(Color.paper).minimumScaleFactor(0.8)
-                        }
-                    }.font(.subheadline.weight(.medium)).foregroundStyle(Color.muted)
-                }
+                qualityBadge(track)
             }
-            Spacer(minLength: 0)
-            Menu {
-                Picker("默认在线音质", selection: Binding(
-                    get: { store.settings.quality },
-                    set: { value in var config = store.settings; config.quality = value; store.configure(config) }
-                )) {
-                    ForEach(SoundQuality.allCases) { quality in Text(quality.name).tag(quality) }
-                }
-                if store.cached { Text("已缓存") }
-                if !store.playbackLabel.isEmpty { Text("当前 · \(store.playbackLabel)") }
-                Button("音源与缓存设置") { store.path.append(.sources) }
-            } label: {
-                Text(track.online == nil ? "本地" : (store.downloadedLabel ?? store.settings.quality.name))
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .foregroundStyle(.white.opacity(0.76))
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(Color.white.opacity(0.085), in: Capsule())
-                    .frame(minHeight: 44)
+            Button { search(track.artist) } label: {
+                Text(track.artist.isEmpty ? "未知歌手" : track.artist).lineLimit(1)
+                    .font(.system(size: 16)).foregroundStyle(.white.opacity(0.73))
             }
-            .buttonStyle(PlayerPressStyle(haptic: true))
-            .layoutPriority(1)
-            .accessibilityLabel("音质设置，\(store.playbackLabel)")
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func qualityBadge(_ track: Track) -> some View {
+        Menu {
+            Picker("默认在线音质", selection: Binding(
+                get: { store.settings.quality },
+                set: { value in var config = store.settings; config.quality = value; store.configure(config) }
+            )) {
+                ForEach(SoundQuality.allCases) { quality in Text(quality.name).tag(quality) }
+            }
+            if store.cached { Text("已缓存") }
+            if !store.playbackLabel.isEmpty { Text("当前 · \(store.playbackLabel)") }
+            Button("音源与缓存设置") { store.path.append(.sources) }
+        } label: {
+            Text(track.online == nil ? "本地" : (store.downloadedLabel ?? store.settings.quality.name).replacingOccurrences(of: " ", with: ""))
+                .font(.system(size: 10.5, weight: .medium))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .foregroundStyle(.white.opacity(0.76))
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 4))
+                .frame(minHeight: 36)
         }
+        .buttonStyle(PlayerPressStyle(haptic: true))
+        .layoutPriority(1)
+        .accessibilityLabel("音质设置，\(store.playbackLabel)")
     }
 
     private func actions(_ track: Track) -> some View {
@@ -350,26 +371,23 @@ struct PlayerScreen: View {
             } label: {
                 Image(systemName: liked ? "heart.fill" : "heart")
                     .foregroundStyle(liked ? Color.coral : Color.paper)
-                    .font(.system(size: 21))
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: 25))
+                    .frame(width: 44, height: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                     .symbolEffect(.bounce, value: reduceMotion ? 0 : favoritePulse)
             }.accessibilityLabel(liked ? "取消喜欢" : "喜欢")
-            Spacer(minLength: 0)
             DownloadButton(track: track)
+            Button { store.path.append(.queue) } label: {
+                Image(systemName: "music.note.list").frame(width: 44, height: 44)
+            }.accessibilityLabel("播放队列")
             Spacer(minLength: 0)
             AudioRouteButton().frame(width: 44, height: 44)
-            Spacer(minLength: 0)
             Button {
                 store.cycleMode()
                 showNote(store.library.queue.mode.label)
             } label: {
                 Image(systemName: store.library.queue.mode.symbol).frame(width: 44, height: 44)
             }.buttonStyle(PlayerPressStyle(haptic: true)).accessibilityLabel(store.library.queue.mode.label)
-            Spacer(minLength: 0)
-            Button { store.path.append(.queue) } label: {
-                Image(systemName: "music.note.list").frame(width: 44, height: 44)
-            }.accessibilityLabel("播放队列")
-            Spacer(minLength: 0)
             more(track)
         }
         .font(.system(size: 20))
@@ -411,7 +429,8 @@ struct PlayerScreen: View {
                 Label("分享歌名与歌手", systemImage: "square.and.arrow.up")
             }
         } label: {
-            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+            Image(systemName: "ellipsis").rotationEffect(.degrees(90))
+                .frame(width: 44, height: 44, alignment: .trailing).contentShape(Rectangle())
         }
         .buttonStyle(PlayerPressStyle(haptic: true))
         .accessibilityLabel("更多")
@@ -434,18 +453,18 @@ struct PlayerScreen: View {
                 if track == nil && !store.tuning { search() } else { store.togglePlayback() }
             } label: {
                 ZStack {
-                    Circle().fill(Color.white)
+                    Circle().strokeBorder(.white, lineWidth: 1.8)
                     if busy {
-                        ProgressView().tint(.black).scaleEffect(1.25)
-                        Image(systemName: "stop.fill").font(.system(size: 8)).foregroundStyle(Color.black)
+                        ProgressView().tint(.white)
+                        Image(systemName: "stop.fill").font(.system(size: 8)).foregroundStyle(Color.white)
                     } else {
                         Image(systemName: track == nil ? "magnifyingglass" : player.wantsPlayback ? "pause.fill" : "play.fill")
-                            .font(.system(size: compact ? 24 : 28, weight: .bold))
+                            .font(.system(size: 17, weight: .semibold))
                             .offset(x: player.wantsPlayback || track == nil ? 0 : 2)
-                            .foregroundStyle(Color.black)
+                            .foregroundStyle(Color.white)
                             .contentTransition(.opacity)
                     }
-                }.frame(width: compact ? 55 : 64, height: compact ? 55 : 64)
+                }.frame(width: compact ? 44 : 46, height: compact ? 44 : 46)
                     .animation(reduceMotion ? nil : MusicStyle.spring, value: player.wantsPlayback)
             }.buttonStyle(PlayerPressStyle(pressedScale: 0.93))
             .accessibilityLabel(busy ? "停止载入" : track == nil ? "搜索音乐" : player.wantsPlayback ? "暂停" : "播放")
@@ -459,7 +478,7 @@ struct PlayerScreen: View {
                     .frame(minWidth: 46, minHeight: 48, alignment: .trailing)
                     .contentShape(Rectangle())
             }
-        }.font(.system(size: 22, weight: .semibold)).foregroundStyle(Color.paper)
+        }.font(.system(size: 18, weight: .medium)).foregroundStyle(.white.opacity(0.75))
     }
 
     private var emptyLibrary: some View {

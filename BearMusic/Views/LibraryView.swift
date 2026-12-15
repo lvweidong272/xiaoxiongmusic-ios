@@ -60,13 +60,7 @@ enum LibrarySection: Hashable {
 
 private extension Array where Element == Track {
     func matching(_ text: String) -> [Track] {
-        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return self }
-        return filter { track in
-            [track.title, track.artist, track.album, track.genre ?? ""].contains {
-                $0.localizedCaseInsensitiveContains(term)
-            }
-        }
+        MusicSearch.Query(text).ranked(self) { [$0.title, $0.artist, $0.album, $0.genre ?? ""] }
     }
 }
 
@@ -108,7 +102,7 @@ private struct LibraryScreen: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
-            .background(Color.black.ignoresSafeArea())
+            .background(Color.settingsBase.ignoresSafeArea())
             .navigationTitle(playlist?.name ?? section.title)
             .navigationBarTitleDisplayMode(section == .home ? .large : .inline)
             .toolbar { controls(proxy) }
@@ -278,12 +272,12 @@ private struct LibraryScreen: View {
             }
         }
         VStack(spacing: 0) {
-            MusicStyle.divider
             settingsRow("音源与播放", route: .sources)
             settingsRow("临时缓存", route: .section(.cached))
         }
-        .padding(.top, 15)
-        .padding(.bottom, 14)
+        .padding(.horizontal, 16)
+        .charcoalCard()
+        .padding(.vertical, 14)
         .libraryRow()
     }
 
@@ -311,15 +305,14 @@ private struct LibraryScreen: View {
     private func settingsRow(_ title: String, route: AppRoute) -> some View {
         Button { store.path.append(route) } label: {
             HStack {
-                Text(title).font(.body).foregroundStyle(Color.paper)
+                Text(title).font(.system(size: 16)).foregroundStyle(Color.paper)
                 Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.muted)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.25))
             }
-            .frame(minHeight: 50)
+            .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(PlayerPressStyle(pressedScale: 0.99))
-        .rowDivider()
     }
 
     private func playlistLabel(_ list: UserPlaylist) -> some View {
@@ -570,7 +563,7 @@ private struct LibraryPlaylistCreator: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .navigationTitle("新建歌单")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -728,7 +721,7 @@ private struct LibraryPlaylistPicker: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.settingsBase.ignoresSafeArea())
         .navigationTitle(list?.name ?? "添加歌曲")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索曲库")

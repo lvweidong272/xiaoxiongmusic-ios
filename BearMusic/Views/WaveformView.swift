@@ -12,6 +12,7 @@ enum TimeLabel {
 
 struct WaveformView: View {
     let samples: [Float]
+    let waveform: Bool
     let duration: Double
     let time: Double
     @Binding var preview: Double?
@@ -35,20 +36,31 @@ struct WaveformView: View {
                 let progress = width * fraction
                 let path = bars(in: geo.size)
                 ZStack(alignment: .leading) {
-                    path.fill(Color.white.opacity(0.22))
-                    path.fill(Color.white)
-                        .mask(alignment: .leading) {
-                            Rectangle().frame(width: progress)
-                        }
-                    if canSeek {
-                        Capsule()
-                            .fill(Color.white)
-                            .frame(width: touching ? 2.5 : 1.5, height: min(34, geo.size.height))
-                            .overlay(alignment: .top) {
-                                Circle().fill(Color.white).frame(width: 10, height: 10)
-                                    .opacity(touching ? 1 : 0)
+                    if waveform {
+                        path.fill(Color.white.opacity(0.22))
+                        path.fill(Color.white)
+                            .mask(alignment: .leading) {
+                                Rectangle().frame(width: progress)
                             }
-                            .offset(x: max(0, min(width - 3, progress - 1)))
+                        if canSeek {
+                            Capsule()
+                                .fill(Color.white)
+                                .frame(width: touching ? 2.5 : 1.5, height: min(34, geo.size.height))
+                                .overlay(alignment: .top) {
+                                    Circle().fill(Color.white).frame(width: 10, height: 10)
+                                        .opacity(touching ? 1 : 0)
+                                }
+                                .offset(x: max(0, min(width - 3, progress - 1)))
+                        }
+                    } else {
+                        Capsule().fill(.white.opacity(0.28)).frame(height: 2)
+                        Capsule().fill(.white).frame(width: progress, height: 2)
+                        if canSeek {
+                            let diameter: CGFloat = touching ? 13 : 9
+                            Circle().fill(.white).frame(width: diameter, height: diameter)
+                                .offset(x: max(0, min(width - diameter, progress - diameter / 2)))
+                                .animation(reduceMotion ? nil : MusicStyle.spring, value: touching)
+                        }
                     }
                 }
                 .frame(width: width, height: geo.size.height, alignment: .leading)
@@ -69,20 +81,15 @@ struct WaveformView: View {
                     })
             }
             .frame(minHeight: 44)
-            HStack {
-                Text(TimeLabel.text(preview ?? time))
-                    .foregroundStyle(preview == nil ? Color.muted : .white)
-                Spacer()
-                if preview != nil {
-                    Label("松开跳转", systemImage: "hand.draw")
-                        .foregroundStyle(Color.paper)
+            .overlay(alignment: .top) {
+                if !waveform, let preview {
+                    Text(TimeLabel.text(preview) + " / " + TimeLabel.text(duration))
+                        .font(MusicStyle.digits).offset(y: -4)
                 }
-                Spacer()
-                Text(canSeek ? TimeLabel.text(duration) : "–:––").foregroundStyle(Color.muted)
             }
-            .font(MusicStyle.digits)
+            if waveform { timestamps }
         }
-        .sensoryFeedback(.selection, trigger: committed)
+        .sensoryFeedback(.impact(weight: .light), trigger: committed)
         .onChange(of: touching) { _, active in if !active { preview = nil } }
         .onDisappear { preview = nil }
         .accessibilityElement(children: .ignore)
@@ -96,6 +103,21 @@ struct WaveformView: View {
             @unknown default: break
             }
         }
+    }
+
+    private var timestamps: some View {
+        HStack {
+            Text(TimeLabel.text(preview ?? time))
+                .foregroundStyle(preview == nil ? Color.muted : .white)
+            Spacer()
+            if preview != nil {
+                Label("松开跳转", systemImage: "hand.draw")
+                    .foregroundStyle(Color.paper)
+            }
+            Spacer()
+            Text(canSeek ? TimeLabel.text(duration) : "–:––").foregroundStyle(Color.muted)
+        }
+        .font(MusicStyle.digits)
     }
 
     private func seconds(at x: CGFloat, width: CGFloat) -> Double {

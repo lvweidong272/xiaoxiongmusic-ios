@@ -21,6 +21,8 @@ struct SearchView: View {
     @State private var filtering = false
     @State private var checking: Task<Void, Never>?
     @State private var appeared = false
+    @State private var completions: [MusicSearch.Suggestion] = []
+    @State private var approximate = false
 
     private let initialTerm: String
 
@@ -110,8 +112,9 @@ struct SearchView: View {
             else if action == .typing && input == initialTerm { action = .submit(UUID()) }
         }
         .onDisappear { checking?.cancel(); checking = nil }
-        .onReceive(store.lx.$sources) { sources in
-            if lxSources != Set(sources.keys) { resetChecks(); lxSources = Set(sources.keys) }
+        .onReceive(store.lx.$manifest) { manifest in
+            let sources = Set(manifest.sources.keys)
+            if lxSources != sources { resetChecks(); lxSources = sources }
         }
         .onChange(of: search.enabled) { _, enabled in
             resetChecks()
@@ -383,16 +386,16 @@ struct SearchView: View {
                     Image(systemName: "arrow.right")
                 }.frame(minHeight: 54).contentShape(Rectangle())
             }.foregroundStyle(Color.paper)
-            let recent = store.searchHistory.terms.filter {
-                $0 != term && $0.localizedStandardContains(term)
-            }
-            ForEach(recent.prefix(6), id: \.self) { value in
-                Button { enter(value); submit() } label: {
+            ForEach(completions) { suggestion in
+                Button { enter(suggestion.text); submit() } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "clock").foregroundStyle(.secondary)
-                        Text(value).lineLimit(1)
+                        Image(systemName: suggestion.origin == .history ? "clock" :
+                              suggestion.origin == .library ? "music.note" : "magnifyingglass")
+                            .frame(width: 18).foregroundStyle(.secondary)
+                        Text(suggestion.text).lineLimit(1)
                         Spacer()
-                        Image(systemName: "arrow.up.left").font(.footnote).foregroundStyle(.secondary)
+                        Text(suggestion.origin == .history ? "最近搜索" : suggestion.origin == .library ? "本机曲库" : "在线")
+                            .font(.caption).foregroundStyle(.secondary)
                     }.frame(minHeight: 50).contentShape(Rectangle())
                 }
             }
@@ -410,6 +413,9 @@ struct SearchView: View {
         } else if term.utf8.count > 512 {
             empty("搜索词太长", hint: "缩短关键词后再试。")
         } else {
+            if approximate {
+                Text("已为你展示相近结果").font(.footnote).foregroundStyle(.secondary).padding(.top, 10)
+            }
             if !lines.isEmpty { searchStatus(count: songs.count) }
             if !songs.isEmpty, lines.contains(where: { supported.contains($0.id) }) {
                 verificationBar(songs)
@@ -677,6 +683,8 @@ struct SearchView: View {
         entries = []
         catalogError = nil
         resetChecks()
+        completions = []
+        approximate = false
         pages.removeAll()
         loading.removeAll()
         action = .typing
@@ -698,6 +706,8 @@ struct SearchView: View {
         resetChecks()
         entries = []
         catalogError = nil
+        completions = []
+        approximate = false
         pages.removeAll()
         loading.removeAll()
         // Changing the filter while composing a term is not a submission.
@@ -718,10 +728,31 @@ struct SearchView: View {
         store.path.removeAll()
     }
 
+    private func suggest(_ search: SearchRequest) async {
+        guard !search.term.isEmpty, search.term.utf8.count <= 512 else { return }
+        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        guard request == search, !Task.isCancelled else { return }
+        let history = store.searchHistory.terms
+        let library = store.library.collection
+        let local = await MusicSearch.localSuggestions(search.term, history: history, library: library)
+        guard request == search, !Task.isCancelled else { return }
+        completions = local
+        guard !store.connection.offline, search.enabled.contains("wy"),
+              let remote = try? await CatalogSearch.suggestions(search.term),
+              request == search, !Task.isCancelled else { return }
+        let keys = Set(local.map(\.id))
+        let online = MusicSearch.suggestions(search.term, history: [], library: [], remote: remote)
+        completions = local + online.filter { !keys.contains($0.id) }
+    }
+
     private func run(_ search: SearchRequest) async {
         guard !Task.isCancelled, request == search else { return }
         loading.removeAll()
-        guard search.action != .typing, !search.action.stopped, !search.term.isEmpty,
+        if search.action == .typing {
+            await suggest(search)
+            return
+        }
+        guard !search.action.stopped, !search.term.isEmpty,
               search.term.utf8.count <= 512 else { return }
         if search.category != .songs { await loadCatalog(search); return }
         var work = [String: Int]()
@@ -760,6 +791,24 @@ struct SearchView: View {
                 loading.remove(response.id)
             }
         }
+        if case .submit = search.action, !Task.isCancelled, request == search, online.count < 2,
+           let softer = MusicSearch.alternative(search.term),
+           let id = search.targets.first(where: { work[$0] == 1 && pages[$0]?.failed == false }) {
+            // Exactly one retry, never retry an error or a rate-limited catalog.
+            loading.insert(id)
+            let similar = try? await CatalogSearch.search(softer, source: id)
+            guard request == search, !Task.isCancelled else { return }
+            loading.remove(id)
+            if let similar, var page = pages[id] {
+                let oldCount = page.tracks.count
+                page.merge(SearchResponse(id: id, page: 1, tracks: similar))
+                if page.tracks.count > oldCount {
+                    page.canContinue = false
+                    pages[id] = page
+                    approximate = true
+                }
+            }
+        }
         verifyFirstPage(search)
     }
 
@@ -767,7 +816,6 @@ struct SearchView: View {
         guard !Task.isCancelled, request == search, !online.isEmpty, !search.action.stopped,
               checking == nil, checked.isEmpty, !store.connection.offline,
               lines.contains(where: { supported.contains($0.id) }) else { return }
-        // The keyboard and recent-search suggestions never issue searches.
         // Allow a small audio check only after a committed query.
         guard search.action != .typing else { return }
         verify(online, automatic: true)
