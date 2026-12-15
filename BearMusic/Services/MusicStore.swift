@@ -1,6 +1,34 @@
 import Combine
 import Foundation
 
+struct SourceFileQueue {
+    // Keep the original URL for security-scoped access, including while the sheet is open.
+    private var files: [URL] = []
+    private(set) var active: URL?
+    var next: URL? { active == nil ? files.first : nil }
+
+    /// False only on overflow. Duplicate notifications need no user feedback.
+    mutating func enqueue(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        if files.contains(where: { $0.standardizedFileURL.path == path }) { return true }
+        guard files.count < 8 else { return false }
+        files.append(url)
+        return true
+    }
+
+    mutating func begin(_ url: URL) -> Bool {
+        guard next == url else { return false }
+        active = url
+        return true
+    }
+
+    mutating func finish() {
+        guard active != nil else { return }
+        files.removeFirst()
+        active = nil
+    }
+}
+
 @MainActor
 final class MusicStore: ObservableObject {
     static let shared = MusicStore()
@@ -8,13 +36,16 @@ final class MusicStore: ObservableObject {
     let lx = LXSource()
     let downloads = DownloadStore()
     @Published var path: [AppRoute] = []
-    @Published var pendingSourceFile: URL?
+    @Published var sourceFiles = SourceFileQueue()
+    var pendingSourceFile: URL? { sourceFiles.next }
 
     func stageSourceFile(_ url: URL) {
         guard url.isFileURL, (url.host ?? "").isEmpty, url.user == nil, url.password == nil,
               url.port == nil, url.path.hasPrefix("/"), !url.hasDirectoryPath,
               ["js", "json"].contains(url.pathExtension.lowercased()) else { return }
-        pendingSourceFile = url
+        if !sourceFiles.enqueue(url) {
+            message = message ?? "音源文件队列已满，请稍后重新打开该文件。"
+        }
     }
 
     @Published private(set) var searchHistory = SearchHistory.load()

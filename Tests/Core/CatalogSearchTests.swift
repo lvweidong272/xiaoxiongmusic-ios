@@ -13,6 +13,20 @@ final class CatalogSearchTests: XCTestCase {
         return track
     }
 
+    func testRankingWaitsForDragDecelerationAndRestingTop() {
+        var ranking = SearchRanking()
+        let verified = ["kw:1": "kw"]
+        ranking.submit(verified)
+        ranking.applyIfIdle(dragging: true, atTop: true, settled: true)
+        XCTAssertTrue(ranking.applied.isEmpty)
+        ranking.applyIfIdle(dragging: false, atTop: true, settled: false)
+        XCTAssertTrue(ranking.applied.isEmpty)
+        ranking.applyIfIdle(dragging: false, atTop: false, settled: true)
+        XCTAssertTrue(ranking.applied.isEmpty)
+        ranking.applyIfIdle(dragging: false, atTop: true, settled: true)
+        XCTAssertEqual(ranking.applied, verified)
+    }
+
     func testAutomaticChecksRespectNetworkBudgetAndStableVerifiedRanking() {
         let songs = (1...20).map { searchHit("wy", $0) }
         for (limited, limit) in [(true, 8), (false, 16)] {

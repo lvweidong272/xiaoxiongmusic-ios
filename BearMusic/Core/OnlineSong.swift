@@ -11,6 +11,22 @@ struct OnlineSong: Codable, Hashable, Sendable {
     var key: String { source + ":" + songID }
 }
 
+/// Apply a verified snapshot only at the resting top, where no scrolled row loses its position.
+struct SearchRanking {
+    private(set) var applied: [String: String] = [:]
+    private var pending: [String: String]?
+
+    mutating func submit(_ verified: [String: String]) {
+        pending = verified
+    }
+
+    mutating func applyIfIdle(dragging: Bool, atTop: Bool, settled: Bool) {
+        guard !dragging, settled, atTop, let pending else { return }
+        applied = pending
+        self.pending = nil
+    }
+}
+
 /// Preserve search rank within each group. A catalog with its own resolver must
 /// not crowd out every result that needs a matching recording on another line.
 enum PlaybackCheckBatch {

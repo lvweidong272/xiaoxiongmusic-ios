@@ -66,7 +66,8 @@ struct LXDefinition: Codable {
         while !head.isEmpty {
             head = head.drop(while: { $0 == "\u{feff}" || $0.isWhitespace })
             if head.hasPrefix("//") {
-                head = head.drop(while: { !$0.isNewline })
+                // Swift treats CRLF as one Character. VT, FF and NEL do not end JS comments.
+                head = head.drop(while: { !["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"].contains($0) })
                 continue
             }
             guard head.hasPrefix("/*") else { break }

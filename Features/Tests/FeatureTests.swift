@@ -327,6 +327,14 @@ final class ListeningExperienceTests: XCTestCase {
         XCTAssertEqual(MusicSearch.suggestions("n", history: ["Night"], library: [], remote: ["Noise"]).map(\.text), ["Night"])
     }
 
+    func testRelevantDuplicateBeyondFirstEightSuggestionsSurvives() async throws {
+        let json = #"{"code":200,"result":{"songs":[{"name":"同名","ar":[{"name":"甲"}]},{"name":"一"},{"name":"二"},{"name":"三"},{"name":"四"},{"name":"五"},{"name":"六"},{"name":"七"},{"name":"同名","ar":[{"name":"周杰伦"}]}],"artists":[{"name":"周杰伦"}]}}"#
+        let remote = try await CatalogSearch.suggestionCandidates("周杰", using: CatalogRequests()) { _ in Data(json.utf8) }
+        let results = MusicSearch.completions("周杰", local: [], remote: remote)
+        XCTAssertEqual(results.map(\.text), ["同名", "周杰伦"])
+        XCTAssertEqual(results.first?.detail, "周杰伦")
+    }
+
     func testOnlyRelevantSongsAndArtistsReachCompletions() async throws {
         let json = #"""
         {"code":200,"result":{

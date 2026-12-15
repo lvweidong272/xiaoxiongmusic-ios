@@ -11,6 +11,7 @@ struct SourceSettingsView: View {
     @State private var address = ""
     @State private var endpoint = ""
     @State private var pending: SourceImport?
+    @State private var reviewVisible = false
     @State private var confirm: DestructiveAction?
     @State private var activity: Activity?
     @State private var work: Task<Void, Never>?
@@ -81,7 +82,10 @@ struct SourceSettingsView: View {
                 pastedReview = SourceImport(reviews: [review], subscription: nil, failed: [])
             }
         }
-        .sheet(item: $pending) { item in
+        .sheet(item: $pending, onDismiss: {
+            reviewVisible = false
+            store.sourceFiles.finish()
+        }) { item in
             NavigationStack {
                 SourceImportReview(item: item) {
                     guard pending?.id == item.id else { return }
@@ -95,14 +99,14 @@ struct SourceSettingsView: View {
                 }
             }
             .preferredColorScheme(.dark)
+            .onAppear { reviewVisible = true }
         }
         .onChange(of: readySourceFile, initial: true) { _, url in
-            guard let url else { return }
-            store.pendingSourceFile = nil
+            guard let url, store.sourceFiles.begin(url) else { return }
             readFile(url)
         }
         .alert("音源与播放", isPresented: Binding(
-            get: { store.message != nil && pending == nil },
+            get: { store.message != nil && pending == nil && !reviewVisible && activity != .reading },
             set: { if !$0 { store.message = nil } }
         )) {
             Button("好") { store.message = nil }
@@ -147,15 +151,20 @@ struct SourceSettingsView: View {
 
     private var readySourceFile: URL? {
         guard store.path.last == .sources, !showingFiles, !showingPaste, pastedReview == nil,
-              pending == nil, confirm == nil, activity == nil, store.message == nil else { return nil }
+              pending == nil, !reviewVisible, confirm == nil, activity == nil, store.message == nil else { return nil }
         return store.pendingSourceFile
     }
 
     private func readFile(_ url: URL) {
         addressFocused = false
         run(.reading) {
-            let text = try await SourceImport.read(url)
-            try await review(text, from: nil)
+            do {
+                let text = try await SourceImport.read(url)
+                try await review(text, from: nil)
+            } catch {
+                if !Task.isCancelled { store.sourceFiles.finish() }
+                throw error
+            }
         }
     }
 
@@ -545,6 +554,7 @@ struct SourceSettingsView: View {
 
     private func cancel() {
         work?.cancel()
+        if activity == .reading { store.sourceFiles.finish() }
         diagnostics = diagnostics.filter { $0.value != "检查中…" }
         work = nil
         activity = nil

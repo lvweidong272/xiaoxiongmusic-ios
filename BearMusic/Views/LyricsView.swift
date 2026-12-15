@@ -274,6 +274,7 @@ private struct LyricText: View, Equatable {
 
     // Take the same break points for both weights, reserving room for the leading-edge zoom.
     private var wrapped: String {
+        guard width.isFinite && width > 1 else { return text }
         let source = text as NSString
         let typesetters = [UIFont.Weight.bold, .semibold].map { weight in
             let font = UIFont.systemFont(ofSize: LyricFocus.fontSize, weight: weight)

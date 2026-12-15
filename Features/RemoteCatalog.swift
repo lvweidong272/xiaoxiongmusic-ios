@@ -148,7 +148,14 @@ extension CatalogSearch {
 
     static func suggestions(_ term: String, using pool: CatalogRequests = CatalogSearch.requests,
                             loader: CatalogLoader? = nil) async throws -> [String] {
-        try await suggestionCandidates(term, using: pool, loader: loader).map(\.text)
+        let candidates = try await suggestionCandidates(term, using: pool, loader: loader)
+        var seen = Set<String>()
+        var names = [String]()
+        for candidate in candidates where seen.insert(candidate.id).inserted {
+            names.append(candidate.text)
+            if names.count == 8 { break }
+        }
+        return names
     }
 
     static func suggestionCandidates(_ term: String, using pool: CatalogRequests = CatalogSearch.requests,
@@ -162,11 +169,12 @@ extension CatalogSearch {
         let root = try await catalog(request, loader: loader, suggestionPool: pool)
         try Task.checkCancellation()
         let result = object(root["result"])
-        var terms = [MusicSearch.Suggestion](), seen = Set<String>()
+        // Keep alternate artists for the same title until completions has checked relevance.
+        var terms = [MusicSearch.Suggestion]()
         for key in ["songs", "artists"] {
-            for item in (result[key] as? [Object] ?? []).prefix(8) {
+            for item in result[key] as? [Object] ?? [] {
                 let value = clean(text(item["name"]))
-                guard !value.isEmpty, value.utf8.count <= 256, seen.insert(MusicSearch.compact(value)).inserted else { continue }
+                guard !value.isEmpty, value.utf8.count <= 256 else { continue }
                 if key == "artists" {
                     terms.append(.init(text: value, origin: .artist, detail: "歌手"))
                 } else {

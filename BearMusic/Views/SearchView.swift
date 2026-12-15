@@ -17,6 +17,9 @@ struct SearchView: View {
     private var supported: Set<String> { lxSources.union(["wy"]).union(store.settings.endpointSources) }
     @State private var checkedFirstPage = false
     @State private var playable: [String: String] = [:]
+    @State private var ranking = SearchRanking()
+    @State private var atTop = false
+    @GestureState private var dragging = false
     @State private var checking: Task<Void, Never>?
     @State private var appeared = false
     @State private var completions: [MusicSearch.Suggestion] = []
@@ -78,6 +81,20 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, MusicStyle.gutter)
                     .padding(.bottom, 40)
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        abs(proxy.frame(in: .scrollView).minY) < 1
+                    } action: { atTop = $0 }
+                }
+                .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
+                // A new drag or a moving viewport cancels the settling delay. Keep reading
+                // positions intact below the top, while still updating verification colors.
+                .task(id: atTop && !dragging && checkedFirstPage) {
+                    guard atTop, !dragging, checkedFirstPage else { return }
+                    do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                        ranking.applyIfIdle(dragging: dragging, atTop: atTop, settled: true)
+                    }
                 }
                 .id(SearchLocation(term: term, scope: scope, category: selection.scope))
                 .overlay(alignment: .topTrailing) { sourceMenu }
@@ -418,7 +435,7 @@ struct SearchView: View {
                 Text("已为你展示相近结果").font(.footnote).foregroundStyle(.secondary).padding(.top, 10)
             }
             if !lines.isEmpty { searchStatus(count: songs.count) }
-            let visible = PlaybackCheckBatch.ranked(songs, playable: playable)
+            let visible = PlaybackCheckBatch.ranked(songs, playable: ranking.applied)
             ForEach(visible) { track in row(track, in: visible, matches: songs) }
             if !songs.isEmpty && (!loading.isEmpty || action.stopped) {
                 HStack(spacing: 10) {
@@ -442,6 +459,7 @@ struct SearchView: View {
         checking = nil
         checkedFirstPage = false
         playable.removeAll()
+        ranking = SearchRanking()
     }
 
     private func verify(_ songs: [Track]) {
@@ -469,7 +487,8 @@ struct SearchView: View {
             guard !Task.isCancelled else { return }
             checkedFirstPage = true
             checking = nil
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) { playable = verified }
+            playable = verified
+            ranking.submit(verified)
         }
     }
 

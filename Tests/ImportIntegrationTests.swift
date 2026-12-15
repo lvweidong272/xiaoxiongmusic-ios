@@ -9,6 +9,31 @@ final class ImportIntegrationTests: XCTestCase {
         return path
     }
 
+    func testSourceFileQueueRetainsActiveAndQueuedFilesInOrder() async throws {
+        var queue = SourceFileQueue()
+        let files = try (0...8).map { try XCTUnwrap(URL(string: "file:///tmp/\($0).js")) }
+        XCTAssertTrue(queue.enqueue(files[0]))
+        XCTAssertTrue(queue.begin(files[0]))
+        XCTAssertNil(queue.next)
+        XCTAssertFalse(queue.begin(files[0]))
+        XCTAssertTrue(queue.enqueue(try XCTUnwrap(URL(string: "file:///tmp/sub/../0.js"))))
+        for file in files[1...7] {
+            XCTAssertTrue(queue.enqueue(file))
+            XCTAssertTrue(queue.enqueue(file))
+        }
+        XCTAssertFalse(queue.enqueue(files[8]))
+        XCTAssertEqual(queue.active, files[0])
+        queue.finish()
+        for file in files[1...7] {
+            XCTAssertEqual(queue.next, file)
+            XCTAssertTrue(queue.begin(file))
+            queue.finish()
+        }
+        XCTAssertNil(queue.next)
+        XCTAssertTrue(queue.enqueue(files[0]))
+        XCTAssertEqual(queue.next, files[0])
+    }
+
     func testCoordinatedSourceReadRejectsNonUTF8AndOversizedFiles() async throws {
         let folder = try tempFolder()
         defer { try? FileManager.default.removeItem(at: folder) }

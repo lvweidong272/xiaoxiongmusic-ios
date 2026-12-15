@@ -58,6 +58,51 @@ final class LXIntegrationTests: XCTestCase {
         return item
     }
 
+    func testJavaScriptLineCommentTerminators() async throws {
+        for separator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            let definition = try LXDefinition(script: "// comment\(separator)/* @name real */")
+            XCTAssertEqual(definition.metadata["name"], "real")
+        }
+        for separator in ["\u{b}", "\u{c}", "\u{85}"] {
+            XCTAssertThrowsError(try LXDefinition(script: "// comment\(separator)/* @name fake */"))
+        }
+    }
+
+    @MainActor
+    func testInflateRejectsOversizedInputOutputAndConcurrentCallsThenRecovers() async throws {
+        let code = #"""
+        /* @name inflate */
+        const {buffer, zlib} = lx.utils;
+        lx.on('request', async () => {
+            if (!zlib) return 'https://unsupported.example.test/test';
+            async function expectError(promise, message) {
+                try { await promise; } catch (error) {
+                    if (error.message === message) return;
+                    throw error;
+                }
+                throw Error('expected ' + message);
+            }
+            const small = buffer.from('789ccb48cdc9c90700062c0215', 'hex');
+            await expectError(zlib.inflate(new ArrayBuffer(1048577)), 'Invalid inflate input');
+            // zlib.compress(bytes(1048577))
+            const large = buffer.from('789cedc13101000000c2a0f54f6d085fa0' + '00'.repeat(1016) + '4e0300f10001', 'hex');
+            await expectError(zlib.inflate(large), 'Inflate limit exceeded');
+            const first = zlib.inflate(small);
+            await expectError(zlib.inflate(small), 'Invalid inflate input');
+            if (buffer.bufToString(await first) !== 'hello' ||
+                buffer.bufToString(await zlib.inflate(small)) !== 'hello') throw Error('recovery');
+            return 'https://audio.example.test/test';
+        });
+        lx.send('inited', {sources: {kw: {type:'music',actions:['musicUrl'],qualitys:['320k']}}});
+        """#
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: Self.transport)
+        try await source.install([source.preview(code, from: nil)], subscription: nil)
+        let result = try await source.resolve(track, quality: "320k")
+        XCTAssertEqual(result.host, "audio.example.test")
+    }
+
     func testBoundedMetadataAfterBOMLineCommentsAndLicense() async throws {
         for opener in ["/*", "/**", "/*!"] {
             let text = "\u{feff}\n// /* @name 假标题 */\r\n\n/* license */\n// v2\n\(opener) @name 真实标题\n * @version 2 */"
