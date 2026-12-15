@@ -116,9 +116,9 @@ final class MusicStore: ObservableObject {
             guard let self, self.player.isPlaying else { return }
             self.savePosition()
         }.store(in: &observers)
-        downloads.freshAudio = { [weak self] track, quality in
+        downloads.freshAudio = { [weak self] track, quality, failedURL in
             guard let self else { throw CancellationError() }
-            return try await self.audioForDownload(track, quality: quality, forceRefresh: true)
+            return try await self.audioForDownload(track, quality: quality, forceRefresh: true, ignoring: failedURL)
         }
         downloads.$items.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             guard let self else { return }
@@ -175,14 +175,15 @@ final class MusicStore: ObservableObject {
     }
 
     func audioForDownload(_ track: Track, quality: SoundQuality, matches: [Track] = [],
-                          forceRefresh: Bool = false) async throws -> ResolvedAudio {
+                          forceRefresh: Bool = false, ignoring failedURL: URL? = nil) async throws -> ResolvedAudio {
         guard canWrite, track.online != nil, let item = collect([track]).first,
               item.id == track.id else { throw PlaybackResolver.Failure.unavailable }
         if item.queueOnly == true { library.update(item) }
         try LibraryFiles.save(library)
         let playing = library.current.flatMap { sameSong(item, $0) ? currentAudio : nil }
         let audio = try await PlaybackResolver.find(item, config: settings, lx: lx,
-            constrained: conserveData, offline: connection.offline, pool: matches.isEmpty ? catalogMatches : matches,
+            constrained: conserveData, offline: connection.offline, ignoring: failedURL,
+            pool: matches.isEmpty ? catalogMatches : matches,
             downloadQuality: quality, playing: playing, forceRefresh: forceRefresh)
         try Task.checkCancellation()
         guard library.track(item.id) != nil else { throw CancellationError() }

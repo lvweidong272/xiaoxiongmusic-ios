@@ -1,6 +1,9 @@
 // Only this fixed host runs in the web page. Source code is passed as structured data
 // to a disposable worker, which has no DOM, app bridge, storage or ambient HTTP access.
 enum LXJavaScript {
+    static let parallelLimit = 8
+    static let requestLimit = 24
+
     static let html = """
         <!doctype html><html><head>
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-eval'; worker-src blob:; child-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
@@ -17,7 +20,7 @@ enum LXJavaScript {
         const fail = () => { window.stopLX(); channel.postMessage('{"kind":"error"}'); };
         worker.onerror = worker.onmessageerror = fail;
         worker.onmessage = ({ data }) => {
-            if (typeof data !== 'string' || data.length > 1100000 || ++count > 40) return fail();
+            if (typeof data !== 'string' || data.length > 1100000 || ++count > \#(2 * requestLimit + 2)) return fail();
             channel.postMessage(data);
         };
         worker.postMessage(payload);
@@ -53,11 +56,11 @@ enum LXJavaScript {
             function request(url, options, callback) {
                 if (typeof options === 'function') { callback = options; options = {}; }
                 if (typeof callback !== 'function') throw new Error('Missing callback');
-                const id = ++nextID;
-                if (done || id > 12 || requests.size >= 4) {
+                if (done || nextID >= \#(requestLimit) || requests.size >= \#(parallelLimit)) {
                     queueMicrotask(() => callback(new Error('Request limit')));
                     return () => {};
                 }
+                const id = ++nextID;
                 options = options || {};
                 const headers = Object.fromEntries(Object.entries(options.headers || {}).map(
                     ([key, value]) => [key.toLowerCase(), String(value)]
@@ -104,6 +107,41 @@ enum LXJavaScript {
                     return new TextDecoder().decode(data);
                 }
             });
+            // RFC 1321, for LX metadata compatibility only. The worker has no
+            // network or native crypto bridge. Both words and length are little-endian.
+            const shifts = [7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21];
+            const constants = Int32Array.from({length: 64}, (_, i) =>
+                Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000));
+            function md5(str) {
+                const bytes = new TextEncoder().encode(String(str));
+                const size = Math.ceil((bytes.length + 9) / 64) * 64;
+                const data = new Uint8Array(size);
+                data.set(bytes);
+                data[bytes.length] = 0x80;
+                const words = new DataView(data.buffer);
+                words.setUint32(size - 8, bytes.length * 8, true);
+                words.setUint32(size - 4, Math.floor(bytes.length / 0x20000000), true);
+                const state = new Int32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]);
+                for (let block = 0; block < size; block += 64) {
+                    let [a, b, c, d] = state;
+                    for (let i = 0; i < 64; i++) {
+                        let f, index;
+                        if (i < 16) { f = (b & c) | (~b & d); index = i; }
+                        else if (i < 32) { f = (d & b) | (~d & c); index = (5 * i + 1) % 16; }
+                        else if (i < 48) { f = b ^ c ^ d; index = (3 * i + 5) % 16; }
+                        else { f = c ^ (b | ~d); index = (7 * i) % 16; }
+                        const x = (a + f + constants[i] + words.getInt32(block + index * 4, true)) | 0;
+                        const shift = shifts[(i >>> 4) * 4 + i % 4];
+                        const next = (b + ((x << shift) | (x >>> (32 - shift)))) | 0;
+                        a = d; d = c; c = b; b = next;
+                    }
+                    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+                }
+                const digest = new DataView(new ArrayBuffer(16));
+                state.forEach((word, i) => digest.setInt32(i * 4, word, true));
+                return buffer.bufToString(digest.buffer, 'hex');
+            }
+
             function start({ script, metadata, request: action }) {
                 const on = (event, callback) => {
                     if (event === EVENT_NAMES.request && typeof callback === 'function') handler = callback;
@@ -134,6 +172,7 @@ enum LXJavaScript {
                     }).catch(fail);
                 };
                 const utils = Object.freeze({ buffer, crypto: Object.freeze({
+                    md5,
                     randomBytes: size => random(new Uint8Array(Math.min(65536, size)))
                 }) });
                 const currentScriptInfo = Object.freeze({ ...metadata, rawScript: script });

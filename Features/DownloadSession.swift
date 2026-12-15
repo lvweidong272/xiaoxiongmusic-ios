@@ -1,7 +1,9 @@
 #if canImport(UIKit)
 import Foundation
 
-/// A single named session for the app. Its delegate runs on the main queue
+/// The named session is reserved for direct cloud CDN offers. Untrusted
+/// providers use a separate session that asks us before *each* redirected GET,
+/// including resumed requests. Both delegates run on the main queue
 /// so that a completed temporary file can be moved before the callback returns,
 /// and a finished-events notification cannot overtake the corresponding jobs.
 @MainActor
@@ -9,6 +11,8 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
     static let identifier = "com.xiaoxiong.music.downloads"
     private weak var owner: DownloadStore?
     private let limit: Int
+    private let transport: LXTransport
+    private var redirects: [UUID: Int] = [:]
     private var running: [UUID: URLSessionDownloadTask] = [:]
     private var received: [UUID: URL] = [:]
     private var failed: [UUID: Error] = [:]
@@ -32,9 +36,22 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
         return URLSession(configuration: config, delegate: self, delegateQueue: .main)
     }()
 
-    init(owner: DownloadStore, limit: Int) {
+    private lazy var controlled: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 600
+        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
+    }()
+
+    init(owner: DownloadStore, limit: Int, transport: LXTransport = .live) {
         self.owner = owner
         self.limit = limit
+        self.transport = transport
     }
 
     func reconnect(_ tokens: Set<UUID>) {
@@ -42,7 +59,12 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
             Task { @MainActor in
                 guard let self else { return }
                 for case let task as URLSessionDownloadTask in tasks {
-                    guard let token = Self.token(task), self.owner?.accepts(token) == true else {
+                    guard let token = Self.token(task), let url = task.originalRequest?.url ?? task.currentRequest?.url,
+                          self.owner?.acceptsSystemTask(token, url: url) == true else {
+                        task.cancel()
+                        continue
+                    }
+                    if let current = task.currentRequest?.url, !self.permits(task, in: self.session, token: token, url: current) {
                         task.cancel()
                         continue
                     }
@@ -54,8 +76,14 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
         }
     }
 
-    func start(_ token: UUID, url: URL, resume: Data?) {
-        let task = resume.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
+    private func permits(_ task: URLSessionTask, in driver: URLSession, token: UUID, url: URL) -> Bool {
+        if driver === controlled { return running[token] === task }
+        return driver === session && owner?.acceptsSystemTask(token, url: url) == true
+    }
+
+    func start(_ token: UUID, url: URL, resume: Data?, managed: Bool) {
+        let driver = managed ? session : controlled
+        let task = resume.map { driver.downloadTask(withResumeData: $0) } ?? driver.downloadTask(with: url)
         task.taskDescription = token.uuidString
         running[token] = task
         task.resume()
@@ -72,7 +100,7 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
                 self.running[token] = nil
                 self.discard(token)
                 self.owner?.interrupted(token, status: (task.response as? HTTPURLResponse)?.statusCode,
-                                        data: resume, error: CancellationError(), paused: true)
+                                        data: resume, error: CancellationError(), paused: true, failedURL: task.response?.url)
                 self.drain()
             }
         })
@@ -88,12 +116,32 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
     }
 
     private func discard(_ token: UUID) {
+        redirects[token] = nil
         failed[token] = nil
         if let url = received.removeValue(forKey: token) { try? FileManager.default.removeItem(at: url) }
     }
 
     nonisolated private static func token(_ task: URLSessionTask) -> UUID? {
         task.taskDescription.flatMap(UUID.init(uuidString:))
+    }
+
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+                                willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                                completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let token = Self.token(task) else { completionHandler(nil); return }
+        Task { @MainActor in
+            guard session === self.controlled, self.running[token] === task else { completionHandler(nil); return }
+            let hop = self.redirects[token, default: 0]
+            self.redirects[token] = hop + 1
+            do {
+                let next = try await DownloadRedirect.request(response, hop: hop, transport: self.transport,
+                                                              original: task.currentRequest)
+                completionHandler(self.running[token] === task && !self.pausing.contains(token) ? next : nil)
+            } catch {
+                if self.running[token] === task { self.failed[token] = error }
+                completionHandler(nil)
+            }
+        }
     }
 
     nonisolated func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -111,7 +159,14 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
                                 totalBytesExpectedToWrite total: Int64) {
         guard let token = Self.token(downloadTask) else { return }
         MainActor.assumeIsolated {
-            guard count <= limit, total <= limit else {
+            guard let url = downloadTask.response?.url ?? downloadTask.currentRequest?.url,
+                  permits(downloadTask, in: session, token: token, url: url) else {
+                failed[token] = LXError.blocked
+                downloadTask.cancel()
+                return
+            }
+            guard count <= limit, total <= limit,
+                  (downloadTask.response?.expectedContentLength ?? -1) <= Int64(limit) else {
                 failed[token] = DownloadFailure.large
                 downloadTask.cancel()
                 return
@@ -133,6 +188,11 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
         guard let token = Self.token(downloadTask) else { return }
         MainActor.assumeIsolated {
             guard owner?.accepts(token) == true, !pausing.contains(token) else { return }
+            guard let url = downloadTask.response?.url,
+                  permits(downloadTask, in: session, token: token, url: url) else {
+                failed[token] = LXError.blocked
+                return
+            }
             let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             do {
                 try FileManager.default.moveItem(at: location, to: file)
@@ -157,7 +217,8 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
                 owner.received(token, file: file, response: response)
             } else {
                 owner.interrupted(token, status: response?.statusCode, data: failed[token] == nil ? resume : nil,
-                                  error: failed[token] ?? error ?? DownloadFailure.incomplete)
+                                  error: failed[token] ?? error ?? DownloadFailure.incomplete,
+                                  failedURL: response?.url ?? task.currentRequest?.url)
             }
         }
     }
@@ -185,25 +246,17 @@ final class DownloadSession: NSObject, URLSessionDownloadDelegate, DownloadSched
         for handler in pending { handler() }
     }
 
-    func target(_ origin: URL, using transport: LXTransport) async throws -> URL {
+    func preflight(_ origin: URL) async throws -> HTTPURLResponse {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
         let session = URLSession(configuration: config, delegate: LXSessionDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        var target = try await transport.checkedURL(origin.absoluteString)
-        for hop in 0...3 {
-            let request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-            let (_, raw) = try await session.bytes(for: request)
-            guard let http = raw as? HTTPURLResponse else { throw DownloadFailure.badSource }
-            if http.statusCode == 200 { return target }
-            guard (300...399).contains(http.statusCode), hop < 3 else {
-                throw DownloadHTTPError(status: http.statusCode)
-            }
-            target = try await transport.checkedRedirect(http)
-        }
-        throw LXError.blocked
+        let request = URLRequest(url: origin, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        let (_, raw) = try await session.bytes(for: request)
+        guard let http = raw as? HTTPURLResponse else { throw DownloadFailure.badSource }
+        return http
     }
 }
 #endif

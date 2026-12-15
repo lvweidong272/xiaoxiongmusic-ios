@@ -7,8 +7,8 @@ import Foundation
 @MainActor
 protocol DownloadScheduling: AnyObject {
     func reconnect(_ tokens: Set<UUID>)
-    func target(_ origin: URL, using transport: LXTransport) async throws -> URL
-    func start(_ token: UUID, url: URL, resume: Data?)
+    func preflight(_ origin: URL) async throws -> HTTPURLResponse
+    func start(_ token: UUID, url: URL, resume: Data?, managed: Bool)
     func pause(_ token: UUID) -> Bool
     func cancel(_ token: UUID)
     func handle(_ handler: @escaping () -> Void)
@@ -35,7 +35,8 @@ final class DownloadStore: ObservableObject {
 
     typealias Job = DownloadJob
     typealias Resolve = @MainActor (Track) async throws -> ResolvedAudio
-    var freshAudio: (@MainActor (Track, SoundQuality) async throws -> ResolvedAudio)?
+    var freshAudio: (@MainActor (Track, SoundQuality, URL?) async throws -> ResolvedAudio)?
+    private var requestURLs: [UUID: URL] = [:]
     private let journal: DownloadJournal
     private let transport: LXTransport
     private var background: DownloadScheduling?
@@ -72,6 +73,14 @@ final class DownloadStore: ObservableObject {
         rebuildIndex()
         for var job in journal.jobs() {
             if byID[job.id] != nil { journal.remove(job.id); continue }
+            if job.pendingHost != nil {
+                if files.hasPending(job, in: journal) {
+                    job.awaitVerification()
+                } else {
+                    job.pendingHost = nil
+                    job.interrupt(paused: true, error: nil, saved: false)
+                }
+            }
             if !job.active && job.hasResumeData && journal.resumeData(for: job, quality: job.requested) == nil {
                 job.interrupt(paused: job.phase == .paused, error: job.error, saved: false)
             }
@@ -81,7 +90,7 @@ final class DownloadStore: ObservableObject {
         background = scheduler
         #if canImport(UIKit)
         if configuration == nil && scheduler == nil {
-            background = DownloadSession(owner: self, limit: byteLimit)
+            background = DownloadSession(owner: self, limit: byteLimit, transport: transport)
         }
         #endif
         if let background { background.reconnect(tokens); return }
@@ -165,11 +174,22 @@ final class DownloadStore: ObservableObject {
         var job = Job(track: track, requested: quality)
         var resume: Data?
         if let existing {
+            if existing.id == track.id, existing.requested == quality, files.hasPending(existing, in: journal),
+               let index = jobs.firstIndex(where: { $0.token == existing.token }) {
+                var retry = existing
+                retry.token = UUID()
+                retry.phase = .checking
+                retry.error = nil
+                jobs[index] = retry
+                verifyPending(retry)
+                return
+            }
             if existing.id == track.id, let data = journal.resumeData(for: existing, quality: quality) {
                 job.bytes = existing.bytes
                 job.total = existing.total
                 job.quality = existing.quality
                 job.source = existing.source
+                job.systemHost = existing.systemHost
                 job.hasResumeData = true
                 job.resuming = true
                 resume = data
@@ -190,21 +210,19 @@ final class DownloadStore: ObservableObject {
                 try Task.checkCancellation()
                 try self.journal.save(job)
                 if let resume, let background = self.background, let url = DownloadJournal.resumeURL(resume) {
-                    let checked = try await self.transport.checkedURL(url.absoluteString)
-                    try self.send(job, url: checked, background: background, resume: resume)
+                    try await self.send(job, url: url, background: background, resume: resume)
                     return
                 }
                 let audio = try await resolve(job.track)
                 try Task.checkCancellation()
                 if let background = self.background, !audio.url.isFileURL {
-                    // System sessions can follow redirects without asking their
-                    // delegate. Resolve the actual GET (including legacy HTTP
-                    // Locations) with our foreground redirect policy first.
-                    let target = try await background.target(audio.url, using: self.transport)
                     var remote = job
+                    if audio.directCloudOffer && audio.source == "wy" {
+                        remote.systemHost = DownloadJob.directHost(audio.url)
+                    }
                     remote.quality = audio.quality
                     remote.source = audio.source
-                    try self.send(remote, url: target, background: background, resume: nil)
+                    try await self.send(remote, url: audio.url, background: background, resume: nil)
                     return
                 }
                 let item = try await files.stage(job.track, audio: audio, token: job.token) { [weak self] count, total in
@@ -212,20 +230,47 @@ final class DownloadStore: ObservableObject {
                 }
                 try self.complete(item, token: job.token)
             } catch {
-                self.interrupted(job.token, status: (error as? DownloadHTTPError)?.status, data: nil, error: error)
+                let http = error as? DownloadHTTPError
+                self.interrupted(job.token, status: http?.status, data: nil, error: error, failedURL: http?.url)
             }
         }
     }
 
-    private func send(_ job: Job, url: URL, background: DownloadScheduling, resume: Data?) throws {
-        try Task.checkCancellation()
-        guard let i = jobs.firstIndex(where: { $0.token == job.token }) else { throw CancellationError() }
+    private func send(_ job: Job, url: URL, background: DownloadScheduling, resume: Data?) async throws {
+        let checked = try await transport.checkedURL(url.absoluteString)
         var transfer = job
+        // A positive probe cannot authorize arbitrary future redirects. Only
+        // a direct offer from the built-in CDN is trusted with system policy.
+        // LX, configured endpoints, legacy URLs and observed redirects always
+        // use the controlled session, even when resuming.
+        if let host = job.systemHost, DownloadJob.directHost(checked) == host {
+            let response = try await background.preflight(checked)
+            guard response.url == checked else { throw LXError.blocked }
+            if DownloadJob.expired(response.statusCode) {
+                throw DownloadHTTPError(status: response.statusCode, url: checked)
+            }
+            try files.checkLength(response)
+            if (300...399).contains(response.statusCode) {
+                transfer.systemHost = nil
+            } else if response.statusCode != 200 {
+                throw DownloadHTTPError(status: response.statusCode, url: checked)
+            }
+        } else {
+            transfer.systemHost = nil
+        }
+        try Task.checkCancellation()
+        guard let i = jobs.firstIndex(where: { $0.token == job.token && $0.active }) else { throw CancellationError() }
         transfer.phase = .transferring
         try journal.save(transfer)
         jobs[i] = transfer
         tasks[job.id] = nil
-        background.start(job.token, url: url, resume: resume)
+        requestURLs[job.token] = checked
+        background.start(job.token, url: checked, resume: resume, managed: transfer.systemHost != nil)
+    }
+
+    func acceptsSystemTask(_ token: UUID, url: URL) -> Bool {
+        guard let host = DownloadJob.directHost(url), accepts(token) else { return false }
+        return jobs.contains { $0.token == token && $0.source == "wy" && $0.systemHost == host }
     }
 
     func accepts(_ token: UUID) -> Bool {
@@ -254,28 +299,68 @@ final class DownloadStore: ObservableObject {
     }
 
     func received(_ token: UUID, file: URL, response: HTTPURLResponse) {
-        guard accepts(token), let i = jobs.firstIndex(where: { $0.token == token }) else {
-            try? FileManager.default.removeItem(at: file)
-            return
-        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard accepts(token), let i = jobs.firstIndex(where: { $0.token == token }) else { return }
         if missingTransfers.remove(token) != nil { jobs[i].resuming = jobs[i].hasResumeData }
         jobs[i].phase = .checking
-        let job = jobs[i]
+        var job = jobs[i]
+        do {
+            guard let url = response.url, job.source != nil, job.quality != nil,
+                  let host = try LXTransport.parsedURL(url.absoluteString).host?.lowercased(),
+                  job.systemHost == nil || job.systemHost == DownloadJob.directHost(url) else {
+                throw LXError.blocked
+            }
+            let bytes = try files.acceptedSize(file, response: response, resumed: job.resuming)
+            job.progress(bytes, total: bytes, reset: true)
+            job.pendingHost = host
+            job.resuming = false
+            job.hasResumeData = false
+            // Preserve the complete body before any fallible DNS lookup. It
+            // cannot be opened by playback until validation and commit succeed.
+            try journal.stagePending(job, from: file)
+            journal.clearResume(job.id)
+            jobs[i] = job
+            requestURLs[token] = nil
+            verifyPending(job)
+        } catch {
+            interrupted(token, status: response.statusCode, data: nil, error: error, failedURL: response.url)
+        }
+    }
+
+    private func verifyPending(_ job: Job) {
         background?.beginProcessing()
         tasks[job.id] = Task { [weak self, files] in
-            defer { try? FileManager.default.removeItem(at: file) }
             guard let self else { return }
             defer { self.background?.endProcessing() }
             do {
-                guard let url = response.url, let source = job.source, let quality = job.quality else {
-                    throw DownloadFailure.badSource
+                guard let host = job.pendingHost, let source = job.source, let quality = job.quality,
+                      files.hasPending(job, in: self.journal) else { throw DownloadFailure.incomplete }
+                let url: URL
+                do {
+                    url = try await self.transport.checkedURL("https://\(host)/")
+                    guard url.host?.lowercased() == host else { throw LXError.blocked }
+                } catch LXError.blocked {
+                    throw LXError.blocked
+                } catch {
+                    // A lookup failure is not evidence of a bad file. Retry
+                    // just this check, even if the app has since relaunched.
+                    guard let i = self.jobs.firstIndex(where: { $0.token == job.token && $0.active }) else { return }
+                    self.jobs[i].awaitVerification()
+                    try? self.journal.save(self.jobs[i])
+                    self.tasks[job.id] = nil
+                    return
                 }
+                try Task.checkCancellation()
+                guard self.accepts(job.token) else { return }
                 let audio = ResolvedAudio(url: url, quality: quality, source: source, cached: false)
-                let item = try await files.stage(job.track, audio: audio, token: token,
-                                                 received: (file, response, job.resuming)) { _, _ in }
-                try self.complete(item, token: token)
+                let item = try await files.stage(job.track, audio: audio, token: job.token,
+                                                 pending: self.journal.pending(job.id)) { _, _ in }
+                try self.complete(item, token: job.token)
             } catch {
-                self.interrupted(token, status: response.statusCode, data: nil, error: error)
+                guard let i = self.jobs.firstIndex(where: { $0.token == job.token && $0.active }) else { return }
+                self.journal.clearPending(job.id)
+                self.jobs[i].pendingHost = nil
+                self.interrupted(job.token, status: nil, data: nil, error: error)
             }
         }
     }
@@ -286,23 +371,30 @@ final class DownloadStore: ObservableObject {
         guard accepts(token) else { return }
         try files.commit(item, token: token)
         journal.remove(item.id)
+        requestURLs[token] = nil
         tasks[item.id] = nil
         jobs.removeAll { $0.token == token }
         items.insert(item, at: 0)
     }
 
-    func interrupted(_ token: UUID, status: Int?, data: Data?, error: Error, paused: Bool = false) {
+    func interrupted(_ token: UUID, status: Int?, data: Data?, error: Error, paused: Bool = false,
+                     failedURL: URL? = nil) {
         guard accepts(token), let i = jobs.firstIndex(where: { $0.token == token }) else { return }
         if missingTransfers.remove(token) != nil { jobs[i].phase = .transferring }
         let job = jobs[i]
         tasks[job.id] = nil
         let usable = data.flatMap(DownloadJournal.resumeURL) != nil
-        if !paused, job.shouldRefresh(status: status, producedResumeData: usable), let freshAudio {
+        let original = requestURLs.removeValue(forKey: token)
+        let rejected = failedURL ?? original
+        let invalid = job.resuming && !usable && (status == 416 ||
+            [.cannotOpenFile, .fileDoesNotExist, .cannotDecodeRawData, .cannotDecodeContentData]
+                .contains((error as? URLError)?.code ?? .unknown))
+        if !paused, job.shouldRefresh(status: status, producedResumeData: usable, invalidResume: invalid), let freshAudio {
             journal.clearResume(job.id)
             var replacement = Job(track: job.track, requested: job.requested)
             replacement.refreshed = true
             jobs[i] = replacement
-            launch(replacement, resume: nil) { try await freshAudio($0, job.requested) }
+            launch(replacement, resume: nil) { try await freshAudio($0, job.requested, rejected) }
             return
         }
         let problem: String
@@ -322,10 +414,11 @@ final class DownloadStore: ObservableObject {
         }
         var stopped = job
         do {
-            try journal.checkpoint(&stopped, data: data, status: status, paused: paused, error: problem)
+            try journal.checkpoint(&stopped, data: data, status: status, paused: paused, error: problem,
+                                   invalidResume: invalid)
         } catch {
-            journal.remove(job.id)
-            stopped.interrupt(paused: false, error: "无法保存断点，请检查存储空间。", saved: false)
+            let saved = stopped.hasResumeData && journal.resumeData(for: stopped, quality: stopped.requested) != nil
+            stopped.interrupt(paused: false, error: "无法保存断点，请检查存储空间。", saved: saved)
         }
         jobs[i] = stopped
     }
@@ -340,15 +433,14 @@ final class DownloadStore: ObservableObject {
             return
         }
         tasks[id]?.cancel()
-        let job = jobs[i]
-        let data = job.hasResumeData ? journal.resumeData(for: job, quality: job.requested) : nil
-        interrupted(token, status: nil, data: data, error: CancellationError(), paused: true)
+        interrupted(token, status: nil, data: nil, error: CancellationError(), paused: true)
     }
 
     func cancel(_ id: UUID) {
         tasks.removeValue(forKey: id)?.cancel()
         if let job = jobs.first(where: { $0.id == id }) {
             missingTransfers.remove(job.token)
+            requestURLs[job.token] = nil
             background?.cancel(job.token)
         }
         journal.remove(id)
@@ -366,7 +458,25 @@ final class DownloadStore: ObservableObject {
     }
 }
 
-struct DownloadHTTPError: Error { let status: Int }
+struct DownloadHTTPError: Error {
+    let status: Int
+    let url: URL?
+}
+
+enum DownloadRedirect {
+    static func request(_ response: HTTPURLResponse, hop: Int, transport: LXTransport,
+                        original: URLRequest? = nil) async throws -> URLRequest {
+        guard hop < 3 else { throw LXError.blocked }
+        let url = try await transport.checkedRedirect(response)
+        var next = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        next.httpShouldHandleCookies = false
+        // Rebuild the GET. Do not carry credentials or arbitrary headers to a new host.
+        for field in ["Range", "If-Range"] {
+            next.setValue(original?.value(forHTTPHeaderField: field), forHTTPHeaderField: field)
+        }
+        return next
+    }
+}
 
 enum DownloadFailure: LocalizedError {
     case badSource, incomplete, large, unsupported, expired
@@ -464,8 +574,30 @@ private struct DownloadFiles: Sendable {
         try resource.setResourceValues(values)
     }
 
+    func checkLength(_ response: HTTPURLResponse) throws {
+        let declared = response.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? -1
+        guard max(declared, response.expectedContentLength) <= Int64(limit) else { throw DownloadFailure.large }
+    }
+
+    func acceptedSize(_ file: URL, response: HTTPURLResponse, resumed: Bool) throws -> Int {
+        try checkLength(response)
+        let count = size(file)
+        guard count <= limit else { throw DownloadFailure.large }
+        guard DownloadResponse.accepts(status: response.statusCode, mime: response.mimeType,
+                range: response.value(forHTTPHeaderField: "Content-Range"), resumed: resumed,
+                expected: response.expectedContentLength, bytes: count,
+                encoded: response.value(forHTTPHeaderField: "Content-Encoding") != nil) else {
+            throw DownloadFailure.incomplete
+        }
+        return count
+    }
+
+    func hasPending(_ job: DownloadJob, in journal: DownloadJournal) -> Bool {
+        job.pendingHost != nil && job.bytes > 0 && job.bytes <= limit && size(journal.pending(job.id)) == job.bytes
+    }
+
     func stage(_ track: Track, audio: ResolvedAudio, token: UUID,
-               received: (URL, HTTPURLResponse, Bool)? = nil, progress: @escaping Progress) async throws -> Item {
+               pending: URL? = nil, progress: @escaping Progress) async throws -> Item {
         guard let song = track.online else { throw DownloadFailure.badSource }
         let fm = FileManager.default
         let scratch = staging(token)
@@ -485,22 +617,15 @@ private struct DownloadFiles: Sendable {
                 try fm.copyItem(at: hit, to: partial)
                 guard size(partial) == count else { throw DownloadFailure.incomplete }
                 progress(count, count)
+            } else if let pending {
+                // Keep the durable name until commit. Prefer a same-volume
+                // link where supported; some file systems forbid links.
+                do { try fm.linkItem(at: pending, to: partial) }
+                catch { try fm.copyItem(at: pending, to: partial) }
             } else {
                 let url = try await transport.checkedURL(audio.url.absoluteString)
-                if let (file, response, resumed) = received {
-                    let count = size(file)
-                    guard count <= limit else { throw DownloadFailure.large }
-                    guard DownloadResponse.accepts(status: response.statusCode, mime: response.mimeType,
-                            range: response.value(forHTTPHeaderField: "Content-Range"), resumed: resumed,
-                            expected: response.expectedContentLength, bytes: count,
-                            encoded: response.value(forHTTPHeaderField: "Content-Encoding") != nil) else {
-                        throw DownloadFailure.incomplete
-                    }
-                    try fm.moveItem(at: file, to: partial)
-                } else {
-                    try await DownloadTransfer.receive(url, to: partial, limit: limit, configuration: configuration,
-                                                       transport: transport, progress: progress)
-                }
+                try await DownloadTransfer.receive(url, to: partial, limit: limit, configuration: configuration,
+                                                   transport: transport, progress: progress)
             }
             try Task.checkCancellation()
             let bytes = size(partial)
@@ -619,16 +744,11 @@ private final class DownloadTransfer: NSObject, URLSessionDataDelegate, @uncheck
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        guard redirects < 3 else {
-            done.finish(throwing: LXError.blocked)
-            completionHandler(nil)
-            return
-        }
+        let hop = redirects
         redirects += 1
         Task { [transport, done] in
             do {
-                let url = try await transport.checkedRedirect(response)
-                completionHandler(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+                completionHandler(try await DownloadRedirect.request(response, hop: hop, transport: transport))
             } catch {
                 // Report the policy or DNS error before URLSession surfaces the declined 3xx.
                 done.finish(throwing: error)
@@ -650,6 +770,11 @@ private final class DownloadTransfer: NSObject, URLSessionDataDelegate, @uncheck
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, DownloadJob.expired(http.statusCode) {
+            failure = DownloadHTTPError(status: http.statusCode, url: http.url)
+            completionHandler(.cancel)
+            return
+        }
         let type = response.mimeType?.lowercased() ?? ""
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.value(forHTTPHeaderField: "Content-Range") == nil,

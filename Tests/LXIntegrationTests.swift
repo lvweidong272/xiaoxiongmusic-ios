@@ -314,6 +314,51 @@ final class LXIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkerMD5AndBoundedParallelRequests() async throws {
+        let script = #"""
+        /** @name LX utility fixture */
+        const { md5 } = lx.utils.crypto;
+        const vectors = [
+            ['', 'd41d8cd98f00b204e9800998ecf8427e'],
+            ['abc', '900150983cd24fb0d6963f7d28e17f72'],
+            ['1234567890'.repeat(8), '57edf4a22be3c955ac49da2e2107b67a'],
+            ['小熊音乐🎵', '56a49e1adbe40d349c0d618c82247a7c']
+        ];
+        if (vectors.some(([text, expected]) => md5(text) !== expected)) throw Error('md5');
+        function fetchOne(index) {
+            return new Promise(resolve => lx.request('https://api.example.test/' + index,
+                (error, _, body) => resolve(error ? error.message : body)));
+        }
+        lx.on(lx.EVENT_NAMES.request, async () => {
+            for (let batch = 0; batch < 3; batch++) {
+                const ids = Array.from({length: 8}, (_, i) => batch * 8 + i);
+                const active = ids.map(fetchOne);
+                if (batch === 0 && await fetchOne(100) !== 'Request limit') throw Error('parallel cap');
+                const replies = await Promise.all(active);
+                if (replies.some((body, i) => body !== String(ids[i]))) throw Error('request lost');
+            }
+            if (await fetchOne(101) !== 'Request limit') throw Error('total cap');
+            return '[00:01]ok';
+        });
+        lx.send(lx.EVENT_NAMES.inited, { sources: {
+            kw: {type:'music', actions:['musicUrl','lyric'], qualitys:['320k']}
+        }});
+        """#
+        let transport = LXTransport(isPublicHost: { $0 == "api.example.test" }, send: { request in
+            let index = try XCTUnwrap(request.url?.lastPathComponent)
+            XCTAssertTrue((0..<24).contains(Int(index) ?? -1))
+            try await Task.sleep(for: .milliseconds(25))
+            return LXResponse(statusCode: 200, headers: [:], body: index)
+        })
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = LXSource(directory: dir, transport: transport)
+        try await source.install(script)
+        let lyrics = try await source.lyrics(track)
+        XCTAssertEqual(lyrics, "[00:01]ok")
+    }
+
+    @MainActor
     func testCatalogDeclarationsAndHiResScriptQuality() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

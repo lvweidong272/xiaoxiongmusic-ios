@@ -670,12 +670,12 @@ struct SearchView: View {
     }
 
     private func enter(_ value: String) {
-        selection.expanded = false
-        entries = []
-        catalogError = nil
         let previous = term
         input = value
         guard previous != term else { return }
+        selection.expanded = false
+        entries = []
+        catalogError = nil
         resetChecks()
         pages.removeAll()
         loading.removeAll()

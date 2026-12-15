@@ -9,6 +9,9 @@ struct ResolvedAudio: Sendable {
     let cached: Bool
     var cloudID: String? = nil
     var downloaded = false
+    // Only an unredirected offer from the built-in cloud catalog is eligible
+    // for system-managed redirects. Never infer provenance from a script URL.
+    var directCloudOffer = false
     var label: String {
         let name = SoundQuality(rawValue: quality)?.name ?? "源端音质"
         if downloaded { return "本地 · \(name)" }
@@ -290,13 +293,13 @@ enum PlaybackResolver {
         case .available(let url, let quality):
             if let actual = await verify(url) {
                 return ResolvedAudio(url: actual, quality: quality.rawValue, source: song.source,
-                                     cached: false, cloudID: song.songID)
+                                     cached: false, cloudID: song.songID, directCloudOffer: actual == url)
             }
             if !standard && quality != .standard, !Task.isCancelled,
                case let .available(backup, lower) = await cloud(song.songID, true),
                backup != url, let actual = await verify(backup) {
                 return ResolvedAudio(url: actual, quality: lower.rawValue, source: song.source,
-                                     cached: false, cloudID: song.songID)
+                                     cached: false, cloudID: song.songID, directCloudOffer: actual == backup)
             }
         case .unknown:
             // The legacy public link is only a fallback for a missing API response.

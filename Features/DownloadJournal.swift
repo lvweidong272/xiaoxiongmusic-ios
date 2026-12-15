@@ -18,6 +18,10 @@ struct DownloadJob: Identifiable, Codable, Sendable {
     var hasResumeData = false
     var resuming = false
     var refreshed = false
+    // Only provenance-checked direct CDN offers may use the system session.
+    // Persist the host, never a signed media URL.
+    var systemHost: String?
+    var pendingHost: String?
 
     var active: Bool { phase != .paused && phase != .failed }
     var fraction: Double? {
@@ -41,9 +45,22 @@ struct DownloadJob: Identifiable, Codable, Sendable {
 
     static func expired(_ status: Int?) -> Bool { status == 403 || status == 410 }
 
-    func shouldRefresh(status: Int?, producedResumeData: Bool) -> Bool {
+    func shouldRefresh(status: Int?, producedResumeData: Bool, invalidResume: Bool = false) -> Bool {
         active && phase != .pausing && !refreshed &&
-            (Self.expired(status) || (resuming && !producedResumeData))
+            (Self.expired(status) || (resuming && invalidResume && !producedResumeData))
+    }
+
+    static func directHost(_ url: URL) -> String? {
+        guard StreamPolicy.accepts(url), url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(), host.hasSuffix(".music.126.net"),
+              !url.path.isEmpty, url.path != "/" else { return nil }
+        return host
+    }
+
+    mutating func awaitVerification() {
+        phase = .failed
+        error = "音频已下载，连接恢复后请重试校验。"
+        resuming = false
     }
 }
 
@@ -105,13 +122,44 @@ struct DownloadJournal: Sendable {
         return url
     }
 
-    func checkpoint(_ job: inout DownloadJob, data: Data?, status: Int?, paused: Bool, error: String?) throws {
-        clearResume(job.id)
-        let accepted = !DownloadJob.expired(status) && data.flatMap(Self.resumeURL) != nil
-        if accepted, let data { try write(data, to: file(job.id, "resume")) }
-        job.interrupt(paused: paused, error: error, saved: accepted)
+    func checkpoint(_ job: inout DownloadJob, data: Data?, status: Int?, paused: Bool,
+                    error: String?, invalidResume: Bool = false) throws {
+        let saved: Bool
+        if DownloadJob.expired(status) || invalidResume {
+            clearResume(job.id)
+            saved = false
+        } else if let data, Self.resumeURL(data) != nil {
+            try write(data, to: file(job.id, "resume"))
+            saved = true
+        } else {
+            // No new blob is expected if DNS failed before submission. Reuse
+            // the previous checkpoint without extending its lifetime.
+            saved = job.hasResumeData && resumeData(for: job, quality: job.requested) != nil
+        }
+        job.interrupt(paused: paused, error: error, saved: saved)
         try save(job)
     }
+
+    func pending(_ id: UUID) -> URL { file(id, "pending") }
+
+    func stagePending(_ job: DownloadJob, from url: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = pending(job.id)
+        clearPending(job.id)
+        try FileManager.default.moveItem(at: url, to: destination)
+        do {
+            #if canImport(UIKit)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                                                  ofItemAtPath: destination.path)
+            #endif
+            try save(job)
+        } catch {
+            clearPending(job.id)
+            throw error
+        }
+    }
+
+    func clearPending(_ id: UUID) { try? FileManager.default.removeItem(at: pending(id)) }
 
     func resumeData(for job: DownloadJob, quality: SoundQuality) -> Data? {
         let url = file(job.id, "resume")
@@ -128,6 +176,7 @@ struct DownloadJournal: Sendable {
     func clearResume(_ id: UUID) { try? FileManager.default.removeItem(at: file(id, "resume")) }
 
     func remove(_ id: UUID) {
+        clearPending(id)
         clearResume(id)
         try? FileManager.default.removeItem(at: file(id, "json"))
     }

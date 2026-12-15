@@ -25,13 +25,18 @@ struct LXTransport: Sendable {
         send: { try await LXTransport.fetch($0) }
     )
 
-    func checkedURL(_ value: String) async throws -> URL {
+    static func parsedURL(_ value: String) throws -> URL {
         guard value.utf8.count <= 16_384, !value.contains("\\"),
               let url = URL(string: value, encodingInvalidCharacters: false),
               url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               (1...65_535).contains(url.port ?? 443),
               let host = url.host?.lowercased(), Self.validHost(host) else { throw LXError.blocked }
-        guard try await isPublicHost(host) else { throw LXError.blocked }
+        return url
+    }
+
+    func checkedURL(_ value: String) async throws -> URL {
+        let url = try Self.parsedURL(value)
+        guard let host = url.host?.lowercased(), try await isPublicHost(host) else { throw LXError.blocked }
         try Task.checkCancellation()
         return url
     }

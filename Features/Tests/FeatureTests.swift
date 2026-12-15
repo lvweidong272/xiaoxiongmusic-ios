@@ -229,12 +229,41 @@ final class DownloadJournalTests: XCTestCase {
         let journal = DownloadJournal(root: folder)
         var job = sample()
         job.resuming = true
-        XCTAssertTrue(job.shouldRefresh(status: nil, producedResumeData: false))
+        XCTAssertFalse(job.shouldRefresh(status: nil, producedResumeData: false))
+        XCTAssertTrue(job.shouldRefresh(status: nil, producedResumeData: false, invalidResume: true))
         XCTAssertFalse(job.shouldRefresh(status: nil, producedResumeData: true))
         for data in [Data(), Data([8, 9]), try blob("http://example.org/audio"), try blob("https://u:p@cdn.example.org/")] {
             try journal.checkpoint(&job, data: data, status: nil, paused: true, error: nil)
             XCTAssertFalse(job.hasResumeData)
             XCTAssertNil(journal.resumeData(for: job, quality: .lossless))
+        }
+    }
+
+    func testPreflightFailureKeepsCheckpointWithoutResettingExpiry() throws {
+        let journal = DownloadJournal(root: folder)
+        var job = sample()
+        let data = try blob()
+        try journal.checkpoint(&job, data: data, status: nil, paused: true, error: nil)
+        let file = folder.appendingPathComponent("Downloads/ResumeData/\(job.id.uuidString).resume")
+        let before = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        job.phase = .resolving
+        job.resuming = true
+        try journal.checkpoint(&job, data: nil, status: nil, paused: false, error: "DNS")
+        XCTAssertEqual(journal.resumeData(for: job, quality: .lossless), data)
+        XCTAssertEqual(job.bytes, 512)
+        XCTAssertEqual(try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, before)
+        try journal.checkpoint(&job, data: nil, status: nil, paused: false, error: "invalid", invalidResume: true)
+        XCTAssertFalse(job.hasResumeData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testBackgroundHostIsRestrictedToDirectHTTPSCloudAssets() throws {
+        let direct = try XCTUnwrap(URL(string: "https://m1.music.126.net/track.mp3"))
+        XCTAssertEqual(DownloadJob.directHost(direct), "m1.music.126.net")
+        for value in ["https://music.163.com/song/media/outer/url", "https://cdn.example.com/file",
+                      "https://m1.music.126.net.example.org/file", "http://m1.music.126.net/file",
+                      "https://m1.music.126.net:8080/file", "https://user@m1.music.126.net/file"] {
+            XCTAssertNil(DownloadJob.directHost(try XCTUnwrap(URL(string: value))))
         }
     }
 

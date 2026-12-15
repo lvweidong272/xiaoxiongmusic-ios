@@ -230,7 +230,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         case "http":
             phase = "network request"
             guard let id = event.id, let request = event.request, requests[id] == nil,
-                  requests.count < 4, requestCount < 12 else { finish(.failure(LXError.failed)); return }
+                  requests.count < LXJavaScript.parallelLimit, requestCount < LXJavaScript.requestLimit else { finish(.failure(LXError.failed)); return }
             requestCount += 1
             requests[id] = Task { [weak self, transport] in
                 let response: LXResponse?

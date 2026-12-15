@@ -203,7 +203,7 @@ struct DownloadsView: View {
                 Spacer()
                 Text(size(downloads.bytesUsed)).font(.title3.monospacedDigit().weight(.medium))
             }
-            Text("支持后台下载。音源支持断点续传时，暂停后可接着下载。清理播放缓存不会移除已下载的歌曲。")
+            Text("小云直连支持后台下载。需要逐次检查跳转的音源可能在后台暂停。音源支持断点续传时可接着下载。")
                 .font(.footnote).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -247,7 +247,7 @@ struct DownloadsView: View {
         switch job.phase {
         case .paused: label = "已暂停"
         case .pausing: label = "正在暂停"
-        case .failed: label = "下载未完成"
+        case .failed: label = job.pendingHost == nil ? "下载未完成" : "等待校验"
         case .checking: label = "正在校验"
         case .transferring, .resolving:
             label = job.resuming ? "正在续传" : job.requested.name
