@@ -20,6 +20,12 @@ final class StreamTests: XCTestCase {
         }
     }
 
+    func testCredentialsAreRejectedBeforeReusingOrUpgradingStreamAddresses() throws {
+        let url = try XCTUnwrap(URL(string: "https://name:secret@cdn.example.org/song"))
+        XCTAssertFalse(StreamPolicy.accepts(url))
+        XCTAssertNil(StreamPolicy.secureRedirect("http://media.example.org/a.mp3", from: url))
+    }
+
     func testCDNRedirectPreservesEscapesAndUpgradesBeforeNetworkRequest() throws {
         let base = try XCTUnwrap(URL(string: "https://music.example.org/play?id=88"))
         XCTAssertEqual(StreamPolicy.secureRedirect("http://media.example.org:80/a%2Fb.mp3?p=1%2B2", from: base)?.absoluteString,

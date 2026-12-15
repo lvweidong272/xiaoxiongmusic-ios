@@ -12,21 +12,25 @@ let package = Package(
             name: "BearCore",
             path: "BearMusic",
             exclude: [
-                "BearMusicApp.swift", "Assets.xcassets", "Car", "Resources", "Services", "Views",
+                "BearMusicApp.swift", "Assets.xcassets", "Car", "Resources", "Views",
+                "Services/AudioCache.swift", "Services/AudioImporter.swift", "Services/DownloadStore.swift",
+                "Services/LXInvocation.swift", "Services/LXJavaScript.swift", "Services/LXSource.swift",
+                "Services/LXTransport.swift", "Services/MusicStore.swift", "Services/PlaybackResolver.swift",
                 "Playback/PlayerEngine.swift", "Playback/NowPlayingController.swift",
                 "Playback/WaveformStore.swift", "Playback/StreamPlayer.swift", "LaunchScreen.storyboard"
             ],
-            sources: ["Core", "Playback/WaveformEnvelope.swift", "Playback/StreamPolicy.swift"]
+            sources: ["Core", "Playback/WaveformEnvelope.swift", "Playback/StreamPolicy.swift",
+                      "Services/LyricsLookup.swift", "Services/MetadataRepair.swift"]
         ),
         .testTarget(
             name: "BearCoreTests",
             dependencies: ["BearCore"],
             path: "Tests",
             exclude: [
-                "PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift", "DownloadTests.swift", "LyricsLookupTests.swift",
-                "AudioCacheTests.swift", "MetadataTests.swift", "LXIntegrationTests.swift", "OnlineIntegrationTests.swift"
+                "PlaybackIntegrationTests.swift", "ImportIntegrationTests.swift", "DownloadTests.swift",
+                "AudioCacheTests.swift", "LXIntegrationTests.swift", "OnlineIntegrationTests.swift"
             ],
-            sources: ["Core", "WaveformTests.swift", "StreamTests.swift"]
+            sources: ["Core", "WaveformTests.swift", "StreamTests.swift", "LyricsLookupTests.swift", "MetadataTests.swift"]
         )
     ]
 )

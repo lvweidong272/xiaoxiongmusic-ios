@@ -26,6 +26,10 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         let request: LXRequest?
     }
 
+    #if targetEnvironment(simulator)
+    private static var realHostReady = false
+    #endif
+
     private let timeout: Duration
     private let hostTimeout: Duration
     private let session: LXWebSession
@@ -53,7 +57,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         // Simulator may have to schedule WebContent and Network processes first.
         // Never charge that startup time to the script's execution budget.
         #if targetEnvironment(simulator)
-        self.hostTimeout = hostTimeout ?? .seconds(60)
+        self.hostTimeout = hostTimeout ?? .seconds(Self.realHostReady ? 60 : 90)
         #else
         self.hostTimeout = hostTimeout ?? min(timeout, .seconds(8))
         #endif
@@ -134,6 +138,9 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard self.webView === webView, !payload.isEmpty, result != nil else { return }
         startup?.cancel()
+        #if targetEnvironment(simulator)
+        if launch == nil { Self.realHostReady = true }
+        #endif
         armDeadline(timeout)
         phase = "starting worker"
         evaluate(LXJavaScript.host, arguments: ["workerCode": LXJavaScript.worker, "payload": payload])

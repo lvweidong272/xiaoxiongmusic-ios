@@ -1,8 +1,10 @@
 import SwiftUI
 
+enum LyricEntry: Hashable { case search, simplified, paste }
+
 enum AppRoute: Hashable {
     case radio, search(String), library, queue, sources, downloads
-    case section(LibrarySection), songInfo(UUID), lyrics(UUID)
+    case section(LibrarySection), songInfo(UUID), lyrics(UUID, LyricEntry = .search)
 
     #if DEBUG && targetEnvironment(simulator)
     var previewName: String? {
@@ -214,9 +216,9 @@ struct AppNavigation: View {
         case .queue: LibraryView(page: .queue, player: store.player)
         case .section(let section): LibraryView(section: section, player: store.player)
         case .downloads: DownloadsView()
-        case .songInfo(let id), .lyrics(let id):
+        case .songInfo(let id), .lyrics(let id, _):
             if let track = store.library.track(id) {
-                if case .lyrics = route { LyricSearchView(track: track) }
+                if case .lyrics(_, let entry) = route { LyricSearchView(track: track, entry: entry) }
                 else { SongInfoView(track: track) }
             } else {
                 ContentUnavailableView("这首歌已移出曲库", systemImage: "music.note")

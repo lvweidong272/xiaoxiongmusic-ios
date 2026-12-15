@@ -8,7 +8,9 @@ struct LyricSearchView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var title: String
     @State private var artist: String
-    @State private var mode = Mode.online
+    @State private var mode: Mode
+    @State private var startSimplified: Bool
+    @State private var savingCover = false
     @State private var pasted = ""
     @State private var choices: [LyricCandidate] = []
     @State private var preview: LyricCandidate?
@@ -20,9 +22,11 @@ struct LyricSearchView: View {
     private enum Mode: Hashable { case online, paste }
     private enum Field: Hashable { case title, artist, text }
 
-    init(track: Track) {
+    init(track: Track, entry: LyricEntry = .search) {
         self.track = track
-        _title = State(initialValue: track.title)
+        _mode = State(initialValue: entry == .paste ? .paste : .online)
+        _startSimplified = State(initialValue: entry == .simplified)
+        _title = State(initialValue: entry == .simplified ? LyricsLookup.simplifiedTitle(track.title) : track.title)
         _artist = State(initialValue: RecommendationEngine.artistKey(track.artist) == nil ? "" : track.artist)
     }
 
@@ -80,6 +84,12 @@ struct LyricSearchView: View {
         .alert("歌词", isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
         )) { Button("好", role: .cancel) {} } message: { Text(error ?? "") }
+        .onAppear {
+            if startSimplified {
+                startSimplified = false
+                search()
+            }
+        }
         .onDisappear { cancelLookup() }
     }
 
@@ -109,8 +119,6 @@ struct LyricSearchView: View {
             }
             .padding(.horizontal, 15)
             .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-            .onChange(of: title) { _, _ in resetSearch() }
-            .onChange(of: artist) { _, _ in resetSearch() }
             Text("可修改搜索词，不会改动歌曲信息。联网搜索会将必要的曲目信息发送给可用来源和 LRCLIB。")
                 .font(.footnote).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -136,7 +144,20 @@ struct LyricSearchView: View {
             }
         }
         if let status, lookup == nil {
-            Text(status).font(.subheadline).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(status).font(.subheadline).foregroundStyle(.secondary)
+                Button("简化歌名重搜") {
+                    title = LyricsLookup.simplifiedTitle(cleanTitle)
+                    search()
+                }.disabled(store.connection.offline)
+                HStack {
+                    Button("手动改词搜") { focus = .title }
+                    Spacer()
+                    Button("粘贴 LRC") { mode = .paste }
+                }.frame(minHeight: 44)
+                CoverPicker(track: track, saving: $savingCover)
+            }
+            .font(.subheadline.weight(.medium)).foregroundStyle(Color.polarMint)
         }
         if !choices.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -164,7 +185,10 @@ struct LyricSearchView: View {
     private func field(_ label: String, binding: Binding<String>, id: Field) -> some View {
         HStack(spacing: 14) {
             Text(label).font(.subheadline).foregroundStyle(.secondary)
-            TextField(id == .title ? "必填" : "可选", text: binding)
+            TextField(id == .title ? "必填" : "可选", text: Binding(
+                get: { binding.wrappedValue },
+                set: { binding.wrappedValue = $0; resetSearch() }
+            ))
                 .accessibilityLabel(label)
                 .focused($focus, equals: id)
                 .submitLabel(id == .title ? .next : .search)
@@ -173,7 +197,7 @@ struct LyricSearchView: View {
                     else { search() }
                 }
             if !binding.wrappedValue.isEmpty {
-                Button { binding.wrappedValue = "" } label: {
+                Button { binding.wrappedValue = ""; resetSearch() } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary).frame(width: 32, height: 44)
                 }
@@ -293,17 +317,15 @@ struct LyricSearchView: View {
         let requestArtist = artist
         let sources = store.settings.active.map(\.id)
         lookup = Task {
-            let results = await LyricsLookup.search(track, title: requestTitle, artist: requestArtist,
-                                                    activeSources: sources, update: { partial in
+            let results = await LyricsLookup.outcome(track, title: requestTitle, artist: requestArtist,
+                                                     activeSources: sources, manual: true, update: { partial in
                 guard !Task.isCancelled else { return }
                 choices = partial
             })
             guard !Task.isCancelled else { return }
-            choices = results
+            choices = results.choices
             lookup = nil
-            if results.isEmpty {
-                status = "暂时没有找到带时间标记的歌词。试试只保留歌名和主要歌手，或粘贴已有的 LRC。"
-            }
+            status = results.issue?.message
         }
     }
 
@@ -338,6 +360,33 @@ struct LyricSearchView: View {
         if id == "lrclib" { return "LRCLIB" }
         if id == "paste" { return "LRC" }
         return store.settings.active.first(where: { $0.id == id })?.name ?? id.uppercased()
+    }
+}
+
+struct LyricRecovery: View {
+    let track: Track
+    let issue: LyricsLookup.Issue
+    var showCover = true
+    @EnvironmentObject private var store: MusicStore
+    @State private var savingCover = false
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(issue.message)
+                .font(.subheadline).foregroundStyle(.white.opacity(0.86))
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            Button("简化歌名重搜") { store.path.append(.lyrics(track.id, .simplified)) }
+                .frame(minHeight: 44).disabled(store.connection.offline)
+            HStack(spacing: 20) {
+                Button("手动改词搜") { store.path.append(.lyrics(track.id)) }
+                Button("粘贴 LRC") { store.path.append(.lyrics(track.id, .paste)) }
+            }.frame(minHeight: 44)
+            if showCover { CoverPicker(track: track, saving: $savingCover) }
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(Color.polarMint)
+        .padding(16)
+        .glassCard(.polarMint, radius: 16)
     }
 }
 

@@ -11,9 +11,15 @@ final class MusicStore: ObservableObject {
     @Published private(set) var searchHistory = SearchHistory.load()
     @Published private(set) var statusNote: String?
     @Published private(set) var repairingID: UUID?
+    @Published private(set) var lyricProblem: (id: UUID, issue: LyricsLookup.Issue)?
     private var noteTask: Task<Void, Never>?
     private var repairID = UUID()
-    private var availableIDs: Set<UUID> { cachedIDs.union(downloads.trackIDs) }
+    private var availableIDs: Set<UUID> {
+        guard !downloads.items.isEmpty else { return cachedIDs }
+        let local = library.tracks.lazy.filter { $0.online != nil && self.downloads.audio(for: $0) != nil }
+        return cachedIDs.union(local.map(\.id))
+    }
+    var downloadedLabel: String? { currentAudio?.downloaded == true ? currentAudio?.label : nil }
     let connection = Connection()
     @Published private(set) var library = MusicLibrary()
     @Published private(set) var lyrics = Lyrics()
@@ -95,6 +101,7 @@ final class MusicStore: ObservableObject {
                 if let sample = try SampleSong.install() { library.add([sample]) }
                 try LibraryFiles.save(library)
             }
+            downloads.restoreDurations(from: library)
             activate(autoplay: false)
         } catch {
             canWrite = false
@@ -108,10 +115,7 @@ final class MusicStore: ObservableObject {
         downloads.$items.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             guard let self else { return }
             self.invalidatePreload()
-            self.updatePreload()
-            if let track = self.library.current, let file = self.downloads.url(for: track.id) {
-                self.player.supplyWaveform(for: track, url: file)
-            }
+            if !self.adoptDownload() { self.updatePreload() }
         }.store(in: &observers)
         connection.$offline.combineLatest(connection.$constrained, connection.$mobile)
             .dropFirst().receive(on: DispatchQueue.main).sink { [weak self] offline, limited, mobile in
@@ -148,13 +152,28 @@ final class MusicStore: ObservableObject {
         } catch { message = "搜索记录没能保存，请检查设备空间。" }
     }
 
-    func audioForDownload(_ track: Track, matches: [Track] = []) async throws -> ResolvedAudio {
+    func download(_ track: Track, quality: SoundQuality, matches: [Track] = []) {
+        let song = saved(track) ?? track
+        if let current = library.current, sameSong(song, current) { cachingTask?.cancel() }
+        downloads.start(song, quality: quality) { [weak self] track in
+            guard let self else { throw CancellationError() }
+            return try await self.audioForDownload(track, quality: quality, matches: matches)
+        }
+    }
+
+    private func sameSong(_ a: Track, _ b: Track) -> Bool {
+        a.id == b.id || (a.online != nil && (a.online?.key == b.online?.key || SongMatch.sameRecording(a, b)))
+    }
+
+    func audioForDownload(_ track: Track, quality: SoundQuality, matches: [Track] = []) async throws -> ResolvedAudio {
         guard canWrite, track.online != nil, let item = collect([track]).first,
               item.id == track.id else { throw PlaybackResolver.Failure.unavailable }
         if item.queueOnly == true { library.update(item) }
         try LibraryFiles.save(library)
+        let playing = library.current.flatMap { sameSong(item, $0) ? currentAudio : nil }
         let audio = try await PlaybackResolver.find(item, config: settings, lx: lx,
-            constrained: conserveData, offline: connection.offline, pool: matches.isEmpty ? catalogMatches : matches)
+            constrained: conserveData, offline: connection.offline, pool: matches.isEmpty ? catalogMatches : matches,
+            downloadQuality: quality, playing: playing)
         try Task.checkCancellation()
         guard library.track(item.id) != nil else { throw CancellationError() }
         return audio
@@ -233,6 +252,7 @@ final class MusicStore: ObservableObject {
         if !same { recordExit(completed: false) }
         library.select(track, in: collection)
         if same {
+            if adoptDownload(autoplay: true) { return }
             if !player.wantsPlayback { player.resume() }
             updatePreload()
             savePosition()
@@ -252,6 +272,7 @@ final class MusicStore: ObservableObject {
         } else if player.current == nil || playbackError != nil || deferredQualitySwitch {
             activate()
         } else {
+            if !player.wantsPlayback && adoptDownload(autoplay: true) { return }
             player.toggle()
         }
     }
@@ -380,7 +401,7 @@ final class MusicStore: ObservableObject {
                         startAt: library.position, autoplay: autoplay)
             playbackLabel = "本地"
             updatePreload()
-        } else if let download = downloads.audio(for: track), !recovery.failedURLs.contains(download.url) {
+        } else if let download = localAudio(track) {
             prefetched = nil
             begin(track, audio: download, autoplay: autoplay)
         } else if let ready = prefetched, ready.id == track.id, ready.expires > Date(),
@@ -418,7 +439,31 @@ final class MusicStore: ObservableObject {
         if autoplay { savePosition() }
     }
 
+    private func localAudio(_ track: Track) -> ResolvedAudio? {
+        guard track.online != nil, let local = downloads.audio(for: track),
+              !recovery.failedURLs.contains(local.url) else { return nil }
+        return local
+    }
+
+    /// The receipt can arrive while paused, resolving, or switching providers.
+    /// Transfer the live position and intent, and cancel any stale network result.
+    private func adoptDownload(autoplay: Bool? = nil) -> Bool {
+        guard let track = library.current, let local = localAudio(track),
+              currentAudio?.url != local.url else { return false }
+        let play = autoplay ?? (player.wantsPlayback || resolving || waitingForConnection)
+        resolveTask?.cancel()
+        cachingTask?.cancel()
+        switchingQuality = false
+        deferredQualitySwitch = false
+        waitingForConnection = false
+        playbackError = nil
+        savePosition()
+        begin(track, audio: local, autoplay: play)
+        return true
+    }
+
     private func begin(_ track: Track, audio: ResolvedAudio, autoplay: Bool = true) {
+        let audio = localAudio(track) ?? audio
         resolving = false
         currentAudio = audio
         cached = audio.cached
@@ -428,11 +473,7 @@ final class MusicStore: ObservableObject {
             library.update(item)
         }
         let source = settings.lines.first(where: { $0.id == audio.source })?.name ?? audio.source
-        if audio.url == downloads.url(for: track.id) {
-            playbackLabel = (SoundQuality(rawValue: audio.quality)?.name ?? "源端音质") + " · 已下载"
-        } else {
-            playbackLabel = audio.cached ? audio.label : "\(source) · \(audio.label)"
-        }
+        playbackLabel = audio.cached ? audio.label : "\(source) · \(audio.label)"
         if autoplay && !audio.cached && (!recovery.failedURLs.isEmpty || track.online?.source != audio.source) {
             notify("已切换到\(source) · \(audio.label)")
         }
@@ -446,7 +487,7 @@ final class MusicStore: ObservableObject {
         library.remember(position, for: track.id)
         if !failedURL.isFileURL { slowUntil = Date().addingTimeInterval(120) }
         if track.online != nil, recovery.reject(url: failedURL, source: currentAudio?.source) {
-            if failedURL.isFileURL, failedURL != downloads.url(for: track.id) {
+            if failedURL.isFileURL, failedURL != downloads.audio(for: track)?.url {
                 Task { await AudioCache.shared.remove(track.id); await refreshCache() }
             }
             notify(failedURL.isFileURL ? "本机副本无法读取，正在找其他版本" : "连接已中断，正在查找同一录音")
@@ -481,7 +522,7 @@ final class MusicStore: ObservableObject {
 
     private func cacheIfNeeded() {
         guard let audio = currentAudio, let track = library.current, !cached, settings.cacheMB > 0,
-              !downloads.contains(track.id), downloads.job(for: track) == nil,
+              downloads.audio(for: track) == nil, downloads.job(for: track) == nil,
               !connection.offline, !conserveData, !connection.mobile else { return }
         cachingTask?.cancel()
         let limit = settings.cacheMB
@@ -510,7 +551,7 @@ final class MusicStore: ObservableObject {
         player.cancelPreload()
         await AudioCache.shared.clear()
         cachedQueue = false
-        cached = library.current.map { downloads.contains($0.id) } ?? false
+        cached = library.current.flatMap { downloads.audio(for: $0) } != nil
         await refreshCache()
         updatePreload()
     }
@@ -621,6 +662,11 @@ final class MusicStore: ObservableObject {
             PlaybackResolver.invalidateChecks()
             invalidatePreload()
             if switchingQuality { resolveTask?.cancel(); switchingQuality = false }
+            if let track = library.current, localAudio(track) != nil {
+                deferredQualitySwitch = false
+                if !adoptDownload() { updatePreload() }
+                return
+            }
             let activeSource = currentAudio?.source ?? library.current?.online?.source
             let disabled = !config.active.contains(where: { $0.id == activeSource })
             if old.quality != config.quality, old.lines == config.lines, old.audioEndpoint == config.audioEndpoint,
@@ -657,7 +703,8 @@ final class MusicStore: ObservableObject {
             // Keep the old recording audible until the replacement returns
             // recognizable audio. Taking the position here would rewind on slow links.
             let replacement = try? await PlaybackResolver.find(track, config: self.settings, lx: self.lx,
-                constrained: self.conserveData, offline: self.connection.offline, pool: self.catalogMatches)
+                constrained: self.conserveData, offline: self.connection.offline, pool: self.catalogMatches,
+                downloaded: self.localAudio(track))
             guard !Task.isCancelled else { return }
             self.switchingQuality = false
             guard let current = self.library.current, current.id == track.id, self.player.current?.id == track.id else { return }
@@ -681,7 +728,9 @@ final class MusicStore: ObservableObject {
         if switchingQuality { resolveTask?.cancel(); switchingQuality = false }
         PlaybackResolver.invalidateChecks()
         invalidatePreload()
-        if library.current?.online != nil, resolving || player.wantsPlayback || playbackError != nil {
+        if let track = library.current, localAudio(track) != nil {
+            if !adoptDownload() { updatePreload() }
+        } else if library.current?.online != nil, resolving || player.wantsPlayback || playbackError != nil {
             savePosition()
             activate()
         } else {
@@ -763,10 +812,8 @@ final class MusicStore: ObservableObject {
         }
         let limited = conserveData || connection.mobile
         let seeds = library.radioSeeds(mode, mood: mood, taste: taste, limit: 3)
-        let aliases = ["电子舞曲": "EDM", "复古迪斯科": "Disco", "松弛爵士": "爵士", "夜跑": "跑步音乐"]
         guard var first = seeds.first else { tune(local, mode: mode, mood: mood); return }
-        if mode == .dj, let scene = aliases[query] { first = scene }
-        else if mode == radioMode, let replacement = seeds.dropFirst().randomElement() { first = replacement }
+        if mode == radioMode, let replacement = seeds.dropFirst().randomElement() { first = replacement }
         // One request per directory. Alternate seeds are only needed if the first one fails.
         var requests: [(term: String, line: String)] = [(first, primary)]
         if !limited {
@@ -785,24 +832,38 @@ final class MusicStore: ObservableObject {
             }
             guard let self, !Task.isCancelled else { return }
             let limitedSearch = await CatalogSearch.isLimited(primary)
-            if hits.isEmpty, !limitedSearch, !limited, !self.connection.offline,
+            if mode == .dj { hits = hits.filter(DJSelection.accepts) }
+            if mode != .dj, hits.isEmpty, !limitedSearch, !limited, !self.connection.offline,
                let short = seeds.first(where: { $0 != first }) {
                 hits = (try? await CatalogSearch.search(short, source: primary)) ?? []
             }
             guard !Task.isCancelled else { return }
             let low = self.settings.quality == .standard || (self.settings.quality == .auto && self.conserveData)
-            let ids = hits.compactMap { $0.online?.source == "wy" ? $0.online?.songID : nil }
-            let availability = await CloudAudioLookup.shared.batch(ids, standard: low)
-            guard !Task.isCancelled else { return }
-            let accessible = hits.filter { item in
-                guard let song = item.online else { return false }
-                if custom.contains(song.source) { return true }
-                guard song.source == "wy" else { return false }
-                if let state = availability[song.songID] { return state != .restricted }
-                return availability.isEmpty
+            func available(_ hits: [Track]) async -> [Track] {
+                let ids = hits.compactMap { $0.online?.source == "wy" ? $0.online?.songID : nil }
+                let availability = await CloudAudioLookup.shared.batch(ids, standard: low)
+                return hits.filter { item in
+                    guard let song = item.online else { return false }
+                    if custom.contains(song.source) { return true }
+                    guard song.source == "wy" else { return false }
+                    if let state = availability[song.songID] { return state != .restricted }
+                    return availability.isEmpty
+                }
             }
-            let queue = self.library.radioMix(mode, local: local, online: accessible,
-                                              taste: taste, count: 24)
+            var accessible = await available(hits)
+            guard !Task.isCancelled else { return }
+            var queue = self.library.radioMix(mode, local: local, online: accessible, taste: taste, count: 24)
+            // Expand once after filtering and checking actual offers, even if the first page was full.
+            if mode == .dj, queue.count < 4, !limitedSearch, !limited, !self.connection.offline,
+               let alternate = DJSelection.alternatives.filter({ term in !requests.contains { $0.term == term } }).randomElement() {
+                let extra = (try? await CatalogSearch.search(alternate, source: primary)) ?? []
+                guard !Task.isCancelled else { return }
+                let dance = extra.filter(DJSelection.accepts)
+                hits += dance
+                accessible += await available(dance)
+                guard !Task.isCancelled else { return }
+                queue = self.library.radioMix(mode, local: local, online: accessible, taste: taste, count: 24)
+            }
             self.tuning = false
             if queue.isEmpty {
                 if limitedSearch {
@@ -819,7 +880,7 @@ final class MusicStore: ObservableObject {
 
     private func tune(_ tracks: [Track], mode: RadioMode, mood: String?, pool: [Track] = []) {
         catalogMatches = pool.isEmpty ? tracks : pool
-        let queue = collect(tracks)
+        let queue = collect(tracks).filter { mode != .dj || DJSelection.accepts($0) }
         guard let first = queue.first else {
             if connection.offline {
                 message = "当前离线，没有匹配的本机歌曲。可前往「我的」查看已下载和临时缓存。"
@@ -845,6 +906,7 @@ final class MusicStore: ObservableObject {
         let folder = LibraryFiles.folder(for: track.id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try text.write(to: LibraryFiles.lyricsURL(for: track), atomically: true, encoding: .utf8)
+        if lyricProblem?.id == track.id { lyricProblem = nil }
         if library.current?.id == track.id {
             lyricsTask?.cancel()
             lyrics = parsed
@@ -886,6 +948,7 @@ final class MusicStore: ObservableObject {
         let token = UUID()
         repairID = token
         repairingID = track.id
+        if lyricProblem?.id == track.id { lyricProblem = nil }
         repairTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.repairID == token { self.repairingID = nil } }
@@ -898,8 +961,15 @@ final class MusicStore: ObservableObject {
                 })
             guard !Task.isCancelled, self.repairID == token, self.library.track(track.id) != nil else { return }
             if lookup, needsLyrics, result.lyrics == nil, let origin = track.online?.source, sources.contains(origin),
-               self.lx.sources[origin] != nil, let text = try? await self.lx.lyrics(track),
-               let valid = LyricsLookup.validLyrics(text) { result.lyrics = valid }
+               self.lx.sources[origin] != nil {
+                do {
+                    result.lyrics = LyricsLookup.validLyrics(try await self.lx.lyrics(track))
+                } catch LXError.unavailableLyrics {
+                    // The source answered successfully but has no lyric for this recording.
+                } catch {
+                    result.lyricIssue = .unavailable
+                }
+            }
             guard !Task.isCancelled, self.repairID == token, let current = self.library.track(track.id),
                   current.title == track.title, current.artist == track.artist else { return }
             var modified = false
@@ -921,12 +991,16 @@ final class MusicStore: ObservableObject {
                     modified = true
                 }
                 if modified, let saved = self.library.track(track.id) { self.player.refreshMetadata(saved) }
-                if manual {
-                    if needsLyrics && !fileManager.fileExists(atPath: lrc.path) {
-                        self.message = modified ? "已更新歌曲资料。同步歌词暂未匹配，可点「在线找歌词」核对版本。" :
-                            "没有找到可靠的匹配。可点「在线找歌词」修改歌名或歌手，再选择歌词。"
+                if needsLyrics && !fileManager.fileExists(atPath: lrc.path), manual || lookup {
+                    let issue = result.lyricIssue ?? (lookup ? .noMatch : .unavailable)
+                    self.lyricProblem = (track.id, issue)
+                } else if manual {
+                    if needsCover && !fileManager.fileExists(atPath: cover.path) {
+                        self.message = result.metadataUnavailable || !lookup ?
+                            "封面服务暂时不可用，已保留原有资料。可在歌曲资料中从相册选封面。" :
+                            "没有找到匹配的封面，已保留原有资料。可在歌曲资料中从相册选封面。"
                     } else {
-                        self.message = modified ? "已补齐找到的歌曲资料。" : "已保留现有资料，没有找到新的匹配。"
+                        self.message = modified ? "已补齐找到的歌曲资料。" : "已有歌词和封面，已保留现有资料。"
                     }
                 }
             } catch {

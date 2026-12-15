@@ -182,6 +182,26 @@ final class RadioTests: XCTestCase {
         XCTAssertEqual(library.radio(.dj, count: 1, now: now, using: &random), [edit])
     }
 
+    func testDJFiltersCalmFavoritesAndCatalogBeforeRankingAndPreload() {
+        let styles = ["轻音乐", "纯音乐", "助眠", "冥想", "白噪音", "轻钢琴", "古筝", "舒缓", "民谣", "Ambient"]
+        let calm = styles.map { song("常听 \($0)", genre: $0) }
+        let taste = RadioTaste(genres: styles, freshness: 0)
+        let beat = song("夜跑节奏", genre: "House")
+        var library = MusicLibrary()
+        library.add(calm + [beat])
+        for track in calm { library.toggleFavorite(track) }
+        XCTAssertTrue(library.radio(.personal, taste: taste).contains(calm[0]))
+        for scene in ["", "电子舞曲", "复古迪斯科", "夜跑", "律动爵士", "松弛爵士", "轻音乐"] {
+            let seeds = library.radioSeeds(.dj, mood: scene, taste: taste)
+            XCTAssertFalse(seeds.isEmpty)
+            XCTAssertTrue(seeds.allSatisfy { term in !styles.contains(where: term.contains) })
+            let hits = styles.map { song("\(scene) DJ · \($0)") }
+            XCTAssertEqual(library.radioMix(.dj, local: calm + [beat], online: hits, taste: taste), [beat])
+        }
+        library.select(beat, in: [beat] + calm)
+        XCTAssertNil(library.nextPlayable(in: .dj, automatic: false, offlineCache: nil))
+    }
+
     func testColdStartSeedsRespectSelectedGenresMoodAndFavorites() throws {
         let library = MusicLibrary()
         let taste = RadioTaste(genres: ["电子", "爵士", "电子", "   "], freshness: 0.65)

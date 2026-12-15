@@ -131,6 +131,34 @@ final class DownloadTests: XCTestCase {
     }
 
     @MainActor
+    func testLosslessDownloadWinsAcrossCatalogIDsAndOnlineQualityChanges() async throws {
+        let store = makeStore()
+        let track = song()
+        store.start(track, quality: .hires) { _ in
+            ResolvedAudio(url: self.remote().url, quality: "lossless", source: "wy", cached: false)
+        }
+        try await waitFor { store.jobs.isEmpty }
+        let remoteMatch = song()
+        let local = try XCTUnwrap(store.audio(for: remoteMatch))
+        XCTAssertEqual(local.url, store.url(for: track.id))
+        XCTAssertEqual(local.label, "本地 · 无损")
+        XCTAssertNil(store.audio(for: song(duration: 2)))
+        let lx = LXSource(directory: root)
+        var config = SourceConfig()
+        for level in [SoundQuality.exhigh, .hires, .standard, .auto] {
+            config.quality = level
+            let result = try await PlaybackResolver.find(remoteMatch, config: config, lx: lx,
+                constrained: false, offline: false, downloaded: local, cloud: { _, _ in
+                    XCTFail("The saved recording must win before network resolution")
+                    return .unknown
+                }) { url in XCTFail("Must not probe the network"); return url }
+            XCTAssertEqual(result.url, local.url)
+            XCTAssertEqual(result.quality, "lossless")
+            XCTAssertTrue(result.downloaded)
+        }
+    }
+
+    @MainActor
     func testDownloadedCacheCopySurvivesCacheClearAndRemovalIsScoped() async throws {
         let cache = AudioCache(directory: root, configuration: configuration)
         let store = makeStore(cache: cache)

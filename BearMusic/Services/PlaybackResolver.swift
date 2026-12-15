@@ -8,8 +8,10 @@ struct ResolvedAudio: Sendable {
     let source: String
     let cached: Bool
     var cloudID: String? = nil
+    var downloaded = false
     var label: String {
         let name = SoundQuality(rawValue: quality)?.name ?? "源端音质"
+        if downloaded { return "本地 · \(name)" }
         return cached ? "\(name) · 缓存" : name
     }
 }
@@ -80,6 +82,7 @@ enum PlaybackResolver {
                      constrained: Bool, offline: Bool, ignoring badURL: URL? = nil,
                      pool: [Track] = [], limitLookup: Bool = false,
                      failures: PlaybackRecovery = PlaybackRecovery(), downloaded: ResolvedAudio? = nil,
+                     downloadQuality: SoundQuality? = nil, playing: ResolvedAudio? = nil,
                      endpointTransport: LXTransport = .live,
                      cloud: @escaping CloudLookup = { await CloudAudioLookup.shared.get($0, standard: $1) },
                      verify: Verify? = nil) async throws -> ResolvedAudio {
@@ -89,10 +92,24 @@ enum PlaybackResolver {
         if let badURL { rejected.insert(badURL) }
         if let audio = downloaded, audio.url.isFileURL, !rejected.contains(audio.url),
            FileManager.default.fileExists(atPath: audio.url.path) { return audio }
+        var config = config
+        if let downloadQuality { config.quality = downloadQuality }
         let active = config.active
         let supported = active.first { $0.id == original.source }
         let levels = config.quality.levels(constrained: constrained, supported: supported?.levels ?? [])
-        if config.cacheMB > 0 || offline {
+        if let downloadQuality {
+            // Do not let an existing lower-quality audition override a new download request.
+            let tiers = SoundQuality.allCases.filter { $0 != .auto }.map(\.rawValue)
+            let offlineLevels = downloadQuality.levels(constrained: false, supported: tiers).map(\.rawValue)
+            let candidates = offline ? offlineLevels + ["native"] : [downloadQuality.rawValue]
+            for level in candidates {
+                if let file = await AudioCache.shared.cached(track.id, level: level), !rejected.contains(file) {
+                    return ResolvedAudio(url: file, quality: level, source: original.source, cached: true)
+                }
+            }
+            if let audio = playing, !offline, !audio.cached, audio.quality == downloadQuality.rawValue,
+               StreamPolicy.accepts(audio.url), !rejected.contains(audio.url) { return audio }
+        } else if config.cacheMB > 0 || offline {
             let available = offline ? [levels[0].rawValue, "hires", "lossless", "exhigh", "standard", "native"] :
                 [levels[0].rawValue] + (config.quality == .auto ? ["standard", "native"] : [])
             for level in available {
@@ -103,7 +120,18 @@ enum PlaybackResolver {
         }
         guard !offline else { throw Failure.offline }
         guard !active.isEmpty else { throw Failure.noSource }
-        let verifyAudio: Verify = verify ?? { await probe($0) }
+        // Keep trying other sources, but preserve the actual address or network
+        // error if every route fails. A DNS failure is not a catalog mismatch.
+        var networkIssue: LXError?
+        func report(_ error: Error) {
+            switch error {
+            case LXError.dns, URLError.cannotFindHost, URLError.dnsLookupFailed: networkIssue = .dns
+            case LXError.blocked: networkIssue = .blocked
+            case LXError.timeout, URLError.timedOut: networkIssue = .timeout
+            default: break
+            }
+        }
+        let verifyAudio: Verify = verify ?? { await probe($0, report: report) }
         let usable: Verify = { url in
             guard !Task.isCancelled, !rejected.contains(url), let target = await verifyAudio(url),
                   !rejected.contains(target) else { return nil }
@@ -111,7 +139,8 @@ enum PlaybackResolver {
         }
         func remembered(_ key: String) -> ResolvedAudio? {
             guard let item = checked[key], item.expiry > Date(), !item.audio.cached,
-                  !rejected.contains(item.audio.url), item.limited == constrained,
+                  !rejected.contains(item.audio.url), StreamPolicy.accepts(item.audio.url),
+                  downloadQuality.map({ item.audio.quality == $0.rawValue }) ?? (item.limited == constrained),
                   !failures.failedSources.contains(item.audio.source),
                   active.contains(where: { $0.id == item.audio.source }) else { return nil }
             return item.audio
@@ -175,16 +204,18 @@ enum PlaybackResolver {
                         gatewayError = error
                     } catch {
                         try Task.checkCancellation()
+                        report(error)
                         gatewayError = .restricted
                     }
                 }
                 do {
                     if let result = try await direct(candidate, levels: options, lx: lx,
-                                                     cloud: cloud, verify: usable) { return result }
+                                                     cloud: cloud, verify: usable, report: report) { return result }
                 } catch Failure.restricted { restricted = true }
             }
         }
         try Task.checkCancellation()
+        if let networkIssue { throw networkIssue }
         if let gatewayError { throw gatewayError }
         if restricted { throw Failure.restricted }
         if throttled { throw CatalogSearch.Failure.rateLimited }
@@ -214,7 +245,7 @@ enum PlaybackResolver {
     }
 
     private static func direct(_ track: Track, levels: [SoundQuality], lx: LXSource,
-                               cloud: CloudLookup, verify: Verify) async throws -> ResolvedAudio? {
+                               cloud: CloudLookup, verify: Verify, report: (Error) -> Void) async throws -> ResolvedAudio? {
         guard let song = track.online else { return nil }
         if let allowed = lx.sources[song.source] {
             for option in levels where allowed.contains(option.lx) {
@@ -224,15 +255,18 @@ enum PlaybackResolver {
                     if let actual = await verify(url) {
                         return ResolvedAudio(url: actual, quality: option.rawValue, source: song.source, cached: false)
                     }
-                } catch LXError.timeout { break }
-                catch { try Task.checkCancellation() }
+                } catch LXError.timeout { report(LXError.timeout); break }
+                catch { try Task.checkCancellation(); report(error) }
             }
         }
         try Task.checkCancellation()
-        if let raw = song.url,
-           let url = try? await LXTransport.live.checkedURL(raw),
-           let actual = await verify(url) {
-            return ResolvedAudio(url: actual, quality: "native", source: song.source, cached: false)
+        if let raw = song.url {
+            do {
+                let url = try await LXTransport.live.checkedURL(raw)
+                if let actual = await verify(url) {
+                    return ResolvedAudio(url: actual, quality: "native", source: song.source, cached: false)
+                }
+            } catch { try Task.checkCancellation(); report(error) }
         }
         guard song.source == "wy", CloudAudio.validID(song.songID) else { return nil }
         let standard = !levels.contains(.exhigh)
@@ -263,8 +297,8 @@ enum PlaybackResolver {
 
     /// Read only a few bytes even when the origin ignores Range. A web error
     /// or a premium redirect must not enter the player or the warm queue.
-    static func probe(_ url: URL, redirects: Int = 3) async -> URL? {
-        guard url.scheme == "https", url.host != nil, !Task.isCancelled else { return nil }
+    static func probe(_ url: URL, redirects: Int = 3, report: (Error) -> Void = { _ in }) async -> URL? {
+        guard StreamPolicy.accepts(url), !Task.isCancelled else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
         request.httpShouldHandleCookies = false
@@ -279,11 +313,10 @@ enum PlaybackResolver {
             let (bytes, raw) = try await session.bytes(for: request)
             guard let response = raw as? HTTPURLResponse else { return nil }
             if [301, 302, 303, 307, 308].contains(response.statusCode) {
-                guard redirects > 0, let location = response.value(forHTTPHeaderField: "Location"),
-                      let candidate = StreamPolicy.secureRedirect(location, from: url),
-                      let next = try? await LXTransport.live.checkedURL(candidate.absoluteString) else { return nil }
+                guard redirects > 0 else { throw LXError.blocked }
+                let next = try await LXTransport.live.checkedRedirect(response)
                 session.invalidateAndCancel()
-                return await probe(next, redirects: redirects - 1)
+                return await probe(next, redirects: redirects - 1, report: report)
             }
             guard [200, 206].contains(response.statusCode),
                   let target = raw.url, target.scheme == "https",
@@ -302,6 +335,9 @@ enum PlaybackResolver {
                 (header[0] == 0xff && header[1] & 0xe0 == 0xe0) || start == "#EXT"
             guard media, !mime.contains("html"), !mime.contains("json") else { return nil }
             return target
-        } catch { return nil }
+        } catch {
+            report(error)
+            return nil
+        }
     }
 }

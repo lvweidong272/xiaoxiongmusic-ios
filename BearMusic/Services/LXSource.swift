@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 enum LXError: LocalizedError {
-    case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, unavailableLyrics, busy
+    case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, dns, unavailableLyrics, busy
 
     var errorDescription: String? {
         switch self {
@@ -12,6 +12,7 @@ enum LXError: LocalizedError {
         case .quality: return "当前音源不支持所选音质。"
         case .timeout: return "音源响应超时，已停止脚本。"
         case .failed: return "音源运行失败，请检查脚本兼容性或网络连接。"
+        case .dns: return "无法解析音源域名，请检查网络或 DNS 设置后重试。"
         case .blocked: return "仅允许不含身份信息的公网 HTTPS 地址。"
         case .unavailableLyrics: return "该音源未提供歌词。"
         case .busy: return "音源正在处理其他请求，请稍后再试。"

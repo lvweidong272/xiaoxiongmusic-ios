@@ -8,6 +8,8 @@ struct DownloadButton: View {
     @EnvironmentObject private var store: MusicStore
     @EnvironmentObject private var downloads: DownloadStore
     @State private var showingFailure = false
+    @State private var choosingQuality = false
+    @AppStorage("lastDownloadQuality") private var preferred = SoundQuality.exhigh.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -36,7 +38,8 @@ struct DownloadButton: View {
                     .accessibilityLabel("下载失败，查看原因")
                     .accessibilityHint(error)
                     .alert("下载未完成", isPresented: $showingFailure) {
-                        Button("重试") { start(song) }
+                        Button("重试") { start(song, quality: job.requested) }
+                        Button("更换音质") { choosingQuality = true }
                         Button("查看下载") { store.path.append(.downloads) }
                         Button("取消", role: .cancel) {}
                     } message: {
@@ -64,7 +67,7 @@ struct DownloadButton: View {
                     .accessibilityValue(job.fraction.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "正在下载")
                 }
             } else {
-                Button { start(song) } label: {
+                Button { choosingQuality = true } label: {
                     Image(systemName: "arrow.down.circle")
                         .frame(width: 44, height: 44)
                 }
@@ -73,10 +76,21 @@ struct DownloadButton: View {
         }
         .buttonStyle(PlayerPressStyle(haptic: true))
         .font(.system(size: 24, weight: .medium))
+        .confirmationDialog("选择下载音质", isPresented: $choosingQuality, titleVisibility: .visible) {
+            ForEach(SoundQuality.allCases.filter { $0 != .auto }) { quality in
+                Button(quality.name + (preferred == quality.rawValue ? " ✓" : "")) {
+                    preferred = quality.rawValue
+                    start(song, quality: quality)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("音源不支持时会降低音质，实际音质可在「已下载」查看。")
+        }
     }
 
-    private func start(_ song: Track) {
-        downloads.start(song) { try await store.audioForDownload($0, matches: matches) }
+    private func start(_ song: Track, quality: SoundQuality) {
+        store.download(song, quality: quality, matches: matches)
         if let message = downloads.message {
             downloads.message = nil
             store.message = message
@@ -190,7 +204,7 @@ struct DownloadsView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(job.track.title).font(.subheadline.weight(.medium)).lineLimit(1)
                     if job.error == nil {
-                        Text(progressLabel(job)).font(MusicStyle.digits).foregroundStyle(.secondary)
+                        Text("\(job.requested.name) · \(progressLabel(job))").font(MusicStyle.digits).foregroundStyle(.secondary)
                     } else {
                         Text("下载未完成").font(.caption).foregroundStyle(Color.berry)
                     }
@@ -198,7 +212,7 @@ struct DownloadsView: View {
                 Spacer(minLength: 0)
                 if job.error != nil {
                     Button("重试") {
-                        downloads.start(store.saved(job.track) ?? job.track) { try await store.audioForDownload($0) }
+                        store.download(job.track, quality: job.requested)
                     }.font(.subheadline.weight(.medium))
                 }
                 Button { downloads.cancel(job.id) } label: {
@@ -307,8 +321,8 @@ struct DownloadsView: View {
     }
 
     private func fileInfo(_ item: DownloadStore.Item) -> String {
-        let quality = SoundQuality(rawValue: item.quality)?.name
-        return [quality, item.format.uppercased(), size(item.bytes)].compactMap { $0 }.joined(separator: " · ")
+        let quality = SoundQuality(rawValue: item.quality)?.name ?? "源端音质"
+        return [quality, item.format.uppercased(), size(item.bytes)].joined(separator: " · ")
     }
 }
 

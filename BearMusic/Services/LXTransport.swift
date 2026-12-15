@@ -17,11 +17,11 @@ struct LXResponse: Sendable {
 }
 
 struct LXTransport: Sendable {
-    var isPublicHost: @Sendable (String) async -> Bool
+    var isPublicHost: @Sendable (String) async throws -> Bool
     var send: @Sendable (URLRequest) async throws -> LXResponse
 
     static let live = LXTransport(
-        isPublicHost: { await LXTransport.publicDNS($0) },
+        isPublicHost: { try await LXTransport.resolveHost($0, lookup: { await publicDNS($0) }) },
         send: { try await LXTransport.fetch($0) }
     )
 
@@ -30,10 +30,17 @@ struct LXTransport: Sendable {
               let url = URL(string: value, encodingInvalidCharacters: false),
               url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               (1...65_535).contains(url.port ?? 443),
-              let host = url.host?.lowercased(), Self.validHost(host),
-              await isPublicHost(host) else { throw LXError.blocked }
+              let host = url.host?.lowercased(), Self.validHost(host) else { throw LXError.blocked }
+        guard try await isPublicHost(host) else { throw LXError.blocked }
         try Task.checkCancellation()
         return url
+    }
+
+    func checkedRedirect(_ response: HTTPURLResponse) async throws -> URL {
+        guard [301, 302, 303, 307, 308].contains(response.statusCode), let origin = response.url,
+              let location = response.value(forHTTPHeaderField: "Location"),
+              let target = StreamPolicy.secureRedirect(location, from: origin) else { throw LXError.blocked }
+        return try await checkedURL(target.absoluteString)
     }
 
     func perform(_ input: LXRequest) async throws -> LXResponse {
@@ -83,13 +90,31 @@ struct LXTransport: Sendable {
         }
     }
 
+    // A transient lookup failure is distinct from a successful lookup of a private address.
+    static func resolveHost(_ host: String, lookup: @Sendable (String) async -> Bool?) async throws -> Bool {
+        if let allowed = await lookup(host) { return allowed }
+        try await Task.sleep(for: .milliseconds(180))
+        guard let allowed = await lookup(host) else { throw LXError.dns }
+        return allowed
+    }
+
+    // Proxy Fake-IP answers are only valid after checking the original DNS name.
+    // Keep the name in the URL for HTTPS trust evaluation. Never accept IP literals.
+    static func acceptsDNSAnswer(_ bytes: [UInt8]) -> Bool {
+        if bytes.count == 16, bytes.starts(with: [0, 100, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0]) {
+            return acceptsDNSAnswer(Array(bytes.suffix(4)))
+        }
+        if bytes.count == 4, bytes[0] == 198, (18...19).contains(bytes[1]) { return true }
+        return publicAddress(bytes)
+    }
+
     // A DNS answer containing even one local address is unsuitable, regardless of address order.
-    private static func publicDNS(_ host: String) async -> Bool {
+    private static func publicDNS(_ host: String) async -> Bool? {
         await withCheckedContinuation { completion in
             DispatchQueue.global(qos: .userInitiated).async {
                 var list: UnsafeMutablePointer<addrinfo>?
                 guard getaddrinfo(host, nil, nil, &list) == 0, let first = list else {
-                    completion.resume(returning: false)
+                    completion.resume(returning: nil)
                     return
                 }
                 defer { freeaddrinfo(first) }
@@ -110,7 +135,7 @@ struct LXTransport: Sendable {
                         bytes = withUnsafeBytes(of: ip) { Array($0) }
                     default: bytes = []
                     }
-                    guard publicAddress(bytes) else {
+                    guard acceptsDNSAnswer(bytes) else {
                         completion.resume(returning: false)
                         return
                     }

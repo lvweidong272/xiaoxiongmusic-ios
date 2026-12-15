@@ -1,14 +1,15 @@
 import SwiftUI
 
 struct LyricsView: View {
+    let track: Track
     let lyrics: Lyrics
     let time: Double
     let seek: (Double) -> Void
-    let addLyrics: () -> Void
     let returnToCover: () -> Void
     @EnvironmentObject private var store: MusicStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var browsing = false
+    @State private var showingActions = false
     @State private var feedback = 0
     @GestureState private var scrolling = false
 
@@ -35,34 +36,72 @@ struct LyricsView: View {
                 }
         )
         .sensoryFeedback(.impact(weight: .light), trigger: feedback)
+        .confirmationDialog("歌词与封面", isPresented: $showingActions, titleVisibility: .visible) {
+            Button("在线补齐歌词与封面") { store.repairSong(track) }
+            Button("手动搜索或粘贴歌词") { store.path.append(.lyrics(track.id)) }
+            Button("修改歌曲资料与封面") { store.path.append(.songInfo(track.id)) }
+            Button("取消", role: .cancel) {}
+        }
+        .accessibilityAction(named: "歌词与封面") { showMenu() }
+        .accessibilityAction(named: "返回封面") { returnToCover() }
+    }
+
+    private func showMenu() {
+        feedback &+= 1
+        showingActions = true
+    }
+
+    private func interaction(tap: @escaping () -> Void) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
+            .exclusively(before: TapGesture())
+            .onEnded { gesture in
+                guard !scrolling else { return }
+                switch gesture {
+                case .first: showMenu()
+                case .second: tap()
+                }
+            }
+    }
+
+    // A separate hit target behind the rows keeps taps on controls and text out of this gesture.
+    private var blank: some View {
+        Color.clear.contentShape(Rectangle())
+            .simultaneousGesture(interaction(tap: returnToCover))
+            .accessibilityHidden(true)
     }
 
     private var empty: some View {
         GeometryReader { geometry in
-            VStack(spacing: 12) {
-                if geometry.size.height >= 175 {
-                    Image(systemName: "quote.bubble")
-                        .font(.largeTitle).foregroundStyle(Color.polarMint)
+            if let problem = store.lyricProblem, problem.id == track.id {
+                ScrollView(showsIndicators: false) {
+                    LyricRecovery(track: track, issue: problem.issue)
+                        .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                        .background { blank }
                 }
-                if store.repairingID == store.library.current?.id && store.settings.repair {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("正在匹配同步歌词").font(.headline)
+            } else {
+                VStack(spacing: 10) {
+                    if geometry.size.height >= 175 {
+                        Image(systemName: "quote.bubble").font(.largeTitle).foregroundStyle(Color.polarMint)
                     }
-                } else { Text("还没有同步歌词").font(.headline) }
-                if geometry.size.height >= 220 {
-                    Text("核对歌曲版本，也可以直接粘贴 LRC。")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    if store.repairingID == track.id {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("正在匹配同步歌词").font(.headline)
+                        }
+                    } else { Text("还没有同步歌词").font(.headline) }
+                    if geometry.size.height >= 220 {
+                        Text("长按补齐资料，轻点空白回到封面")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Button { store.path.append(.lyrics(track.id)) } label: {
+                        Label("在线找歌词或粘贴 LRC", systemImage: "text.magnifyingglass")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(Color.polarMint)
+                            .padding(.horizontal, 18).frame(minHeight: 44).glassPill(.polarMint)
+                    }.buttonStyle(PlayerPressStyle())
                 }
-                Button(action: addLyrics) {
-                    Label("在线找歌词", systemImage: "text.magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.polarMint)
-                        .padding(.horizontal, 18).frame(minHeight: 44)
-                        .glassPill(.polarMint)
-                }.buttonStyle(PlayerPressStyle())
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { blank }
+            }
         }
     }
 
@@ -76,6 +115,8 @@ struct LyricsView: View {
                         }
                     }
                     .padding(.vertical, max(0, geo.size.height / 2 - 24))
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .leading)
+                    .background { blank }
                 }
                 .mask(LinearGradient(colors: [.clear, .black, .black, .black, .black, .clear],
                                      startPoint: .top, endPoint: .bottom))
@@ -97,29 +138,30 @@ struct LyricsView: View {
         let line = lyrics.lines[index]
         let current = index == highlighted
         let focus = LyricFocus(index: index, current: highlighted, browsing: browsing, reduceMotion: reduceMotion)
-        return Button {
-            guard !scrolling else { return }
+        let jump = {
             browsing = false
             feedback &+= 1
             seek(line.time)
             center(index, using: proxy)
-        } label: {
-            HStack(spacing: 11) {
-                Capsule().fill(Color.polarMint)
-                    .frame(width: 3, height: 24).opacity(current ? 1 : 0)
-                Text(line.text)
-                    .font(.system(.title2, design: .rounded, weight: .bold))
-                    .multilineTextAlignment(.leading).lineSpacing(5)
-                    .foregroundStyle(current ? Color.polarMint : .white)
-                    .opacity(focus.opacity)
-                    .scaleEffect(focus.scale, anchor: .leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(minHeight: 48)
-            .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: highlighted)
         }
-        .buttonStyle(PlayerPressStyle(pressedScale: 0.98))
+        return HStack(spacing: 11) {
+            Capsule().fill(Color.polarMint)
+                .frame(width: 3, height: 24).opacity(current ? 1 : 0)
+            Text(line.text)
+                .font(.system(.title2, design: .rounded, weight: .bold))
+                .multilineTextAlignment(.leading).lineSpacing(5)
+                .foregroundStyle(current ? Color.polarMint : .white)
+                .opacity(focus.opacity)
+                .scaleEffect(focus.scale, anchor: .leading)
+        }
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: highlighted)
+        .simultaneousGesture(interaction(tap: jump))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { jump() }
+        .accessibilityAction(named: "歌词与封面") { showMenu() }
         .accessibilityHint("跳到 \(TimeLabel.text(line.time))")
         .accessibilityAddTraits(current ? .isSelected : [])
     }

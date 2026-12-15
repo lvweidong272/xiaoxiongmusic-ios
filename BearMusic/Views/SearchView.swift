@@ -408,7 +408,7 @@ struct SearchView: View {
         checked.insert(key)
         if let result {
             let source = lines.first { $0.id == result.source }?.name ?? result.source
-            playable[key] = result.source == track.online?.source ? result.label : source + " · " + result.label
+            playable[key] = result.downloaded || result.source == track.online?.source ? result.label : source + " · " + result.label
         }
     }
 

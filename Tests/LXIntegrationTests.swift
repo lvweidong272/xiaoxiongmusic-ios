@@ -149,6 +149,57 @@ final class LXIntegrationTests: XCTestCase {
         XCTAssertNil(source.name)
     }
 
+    func testProxyDNSAndTransientLookupFailure() async throws {
+        actor Lookup {
+            var attempts = 0
+            func next() -> Bool? {
+                attempts += 1
+                return attempts == 1 ? nil : LXTransport.acceptsDNSAnswer([198, 18, 10, 4])
+            }
+        }
+        let lookup = Lookup()
+        let transport = LXTransport(isPublicHost: { host in
+            try await LXTransport.resolveHost(host) { _ in await lookup.next() }
+        }, send: { _ in throw URLError(.unsupportedURL) })
+        let url = try await transport.checkedURL("https://audio.example.test/song")
+        XCTAssertEqual(url.host, "audio.example.test")
+        let count = await lookup.attempts
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(LXTransport.acceptsDNSAnswer([198, 19, 255, 255]))
+        XCTAssertFalse(LXTransport.publicAddress([198, 18, 1, 1]))
+        for bytes: [UInt8] in [[10, 1, 2, 3], [127, 255, 0, 1], [172, 16, 0, 1], [192, 168, 0, 1],
+                               [169, 254, 1, 1], [0xfc] + Array(repeating: 0, count: 15),
+                               [0xfd] + Array(repeating: 0, count: 15)] {
+            XCTAssertFalse(LXTransport.acceptsDNSAnswer(bytes))
+        }
+        do {
+            _ = try await LXTransport.resolveHost("audio.example.test") { _ in nil }
+            XCTFail("DNS failure must not be accepted or described as a malformed address")
+        } catch LXError.dns {
+            XCTAssertNotEqual(LXError.dns.localizedDescription, LXError.blocked.localizedDescription)
+        }
+    }
+
+    func testDownloadRedirectUpgradesHTTPThenRechecksHost() async throws {
+        let origin = try XCTUnwrap(URL(string: "https://audio.example.test/song"))
+        func redirect(_ location: String) throws -> HTTPURLResponse {
+            try XCTUnwrap(HTTPURLResponse(url: origin, statusCode: 302, httpVersion: "HTTP/1.1",
+                                          headerFields: ["Location": location]))
+        }
+        let upgraded = try await Self.transport.checkedRedirect(redirect("http://cdn.example.test:80/a%2Fb?key=a%2Bb"))
+        XCTAssertEqual(upgraded.absoluteString, "https://cdn.example.test/a%2Fb?key=a%2Bb")
+        let publicDNS = LXTransport(isPublicHost: { _ in true }, send: { _ in throw URLError(.unsupportedURL) })
+        for bad in ["http://a:b@cdn.example.test/song", "https://user@cdn.example.test/",
+                    "http://10.0.0.1/song", "https://192.168.1.1/", "http://[fc00::1]/",
+                    "http://localhost/song", "https://music.local/", "https://198.18.1.2/",
+                    "http://172.31.1.1/", "http://169.254.0.1/", "https://[::1]/", "http://127.0.0.2/"] {
+            do {
+                _ = try await publicDNS.checkedRedirect(redirect(bad))
+                XCTFail("Unsafe redirect accepted: \(bad)")
+            } catch LXError.blocked {}
+        }
+    }
+
     func testRestrictedDestinationsAndRedirects() async throws {
         let transport = LXTransport(isPublicHost: { $0 != "private.example.test" }, send: { _ in
             LXResponse(statusCode: 302, headers: ["location": "https://private.example.test/"], body: "")

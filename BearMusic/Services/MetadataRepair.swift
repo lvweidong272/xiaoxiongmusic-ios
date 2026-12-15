@@ -14,12 +14,14 @@ struct RepairResult: Sendable {
     var track: Track
     var artwork: Data?
     var lyrics: String?
+    var lyricIssue: LyricsLookup.Issue?
+    var metadataUnavailable = false
 }
 
 /// Returns proposed changes only. The caller owns disk writes and can discard stale results.
 enum MetadataRepair {
     private typealias Object = [String: Any]
-    typealias Fetch = @Sendable (URL, Int) async -> Data?
+    typealias Fetch = @Sendable (URL, Int) async throws -> Data?
     typealias EarlyLyrics = @MainActor @Sendable (String) -> Void
 
     static func repair(_ track: Track, needsLyrics: Bool, needsCover: Bool, allowLookup: Bool) async -> RepairResult {
@@ -31,7 +33,7 @@ enum MetadataRepair {
                        activeSources: [String], onLyrics: EarlyLyrics? = nil) async -> RepairResult {
         await repair(track, needsLyrics: needsLyrics, needsCover: needsCover,
                      allowLookup: allowLookup, activeSources: activeSources, onLyrics: onLyrics) {
-            await MetadataHTTP.fetch($0, limit: $1)
+            try await MetadataHTTP.fetch($0, limit: $1)
         }
     }
 
@@ -53,25 +55,32 @@ enum MetadataRepair {
         let original = result.track
         let requested = needsLyrics && result.lyrics == nil
         let sources = activeSources ?? [track.online?.source].compactMap { $0 }
-        async let lyrics: LyricCandidate? = {
+        async let lyrics: LyricsLookup.Outcome? = {
             guard requested, !Task.isCancelled else { return nil }
-            let found = await LyricsLookup.automatic(original, activeSources: sources, fetch: fetch)
-            if let text = found?.text, !Task.isCancelled { await onLyrics?(text) }
+            let found = await LyricsLookup.outcome(original, title: original.title, artist: original.artist,
+                                                   activeSources: sources, manual: false, fetch: fetch)
+            if let text = found.choices.first?.text, !Task.isCancelled { await onLyrics?(text) }
             return found
         }()
         let deadline = ContinuousClock.now.advanced(by: .seconds(14))
         func load(_ url: URL?, limit: Int = 2_000_000) async -> Data? {
-            guard let url, !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
-            return await withTaskGroup(of: Data?.self) { group in
-                group.addTask { await fetch(url, limit) }
-                group.addTask {
-                    try? await Task.sleep(until: deadline, clock: .continuous)
-                    return nil
+            guard let url, !Task.isCancelled else { return nil }
+            do {
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                return try await withThrowingTaskGroup(of: Data?.self) { group in
+                    group.addTask { try await fetch(url, limit) }
+                    group.addTask {
+                        try await Task.sleep(until: deadline, clock: .continuous)
+                        throw URLError(.timedOut)
+                    }
+                    defer { group.cancelAll() }
+                    guard let data = try await group.next() ?? nil, !Task.isCancelled,
+                          data.count <= limit else { return nil }
+                    return data
                 }
-                defer { group.cancelAll() }
-                guard let data = await group.next() ?? nil, !Task.isCancelled,
-                      data.count <= limit else { return nil }
-                return data
+            } catch {
+                result.metadataUnavailable = true
+                return nil
             }
         }
 
@@ -126,7 +135,9 @@ enum MetadataRepair {
                 }
             }
         }
-        if let match = await lyrics, !Task.isCancelled {
+        let outcome = await lyrics
+        result.lyricIssue = outcome?.issue
+        if let match = outcome?.choices.first, !Task.isCancelled {
             fill(&result.track, artist: match.artist, album: match.album)
             result.lyrics = match.text
         }
@@ -287,36 +298,41 @@ final class MetadataHTTP: NSObject, URLSessionTaskDelegate, Sendable {
         return parts.url
     }
 
-    static func fetch(_ url: URL, limit: Int) async -> Data? {
+    static func fetch(_ url: URL, limit: Int) async throws -> Data? {
         guard let safe = trustedURL(url.absoluteString), let host = safe.host, !Task.isCancelled else { return nil }
         if (host == "music.163.com" && safe.path == "/api/search/get/web") ||
            (host == "songsearch.kugou.com" && safe.path == "/song_search_v2") {
-            guard let data = try? await CatalogSearch.lyricPage(safe, source: host == "music.163.com" ? "wy" : "kg"),
-                  data.count <= limit else { return nil }
+            let data = try await CatalogSearch.lyricPage(safe, source: host == "music.163.com" ? "wy" : "kg")
+            guard data.count <= limit else { return nil }
             return data
         }
-        guard await gate.admit(host), !Task.isCancelled else { return nil }
+        guard await gate.admit(host), !Task.isCancelled else { throw CatalogSearch.Failure.rateLimited }
         var request = URLRequest(url: safe, timeoutInterval: host == "lrclib.net" ? 8 : 4)
-        request.setValue("BearMusic/0.3", forHTTPHeaderField: "User-Agent")
-        do {
-            #if canImport(Darwin)
-            let (stream, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  http.expectedContentLength <= limit else { return nil }
-            var bytes = Data()
-            if http.expectedContentLength > 0 { bytes.reserveCapacity(Int(http.expectedContentLength)) }
-            for try await byte in stream {
-                if bytes.count >= limit || Task.isCancelled { return nil }
-                bytes.append(byte)
-            }
-            return bytes
-            #else
-            let (data, response) = try await session.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= limit else { return nil }
-            return data
-            #endif
-        } catch {
-            return nil
+        request.setValue("BearMusic/0.4.1", forHTTPHeaderField: "User-Agent")
+        #if canImport(Darwin)
+        let (stream, response) = try await session.bytes(for: request)
+        guard try accepts(response), response.expectedContentLength <= limit else { return nil }
+        var bytes = Data()
+        if response.expectedContentLength > 0 { bytes.reserveCapacity(Int(response.expectedContentLength)) }
+        for try await byte in stream {
+            if bytes.count >= limit || Task.isCancelled { return nil }
+            bytes.append(byte)
+        }
+        return bytes
+        #else
+        let (data, response) = try await session.data(for: request)
+        guard try accepts(response), data.count <= limit else { return nil }
+        return data
+        #endif
+    }
+
+    private static func accepts(_ response: URLResponse) throws -> Bool {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        switch http.statusCode {
+        case 200: return true
+        case 204, 404, 410: return false
+        case 429: throw CatalogSearch.Failure.rateLimited
+        default: throw CatalogSearch.Failure.unavailable
         }
     }
 

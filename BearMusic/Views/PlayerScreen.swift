@@ -41,16 +41,17 @@ struct PlayerScreen: View {
             let width = geo.size.width
             let inset: CGFloat = width < 370 ? 16 : 21
             let compact = height < 730 || showingLyrics
+            let showCaption = !showingLyrics || failure != nil
             let wide = width > height && width >= 540
             VStack(spacing: 0) {
                 header.frame(height: 48)
                 if let track {
                     if wide {
-                        let side = min(max(115, height - 112), width * 0.39, width - inset * 2 - 294)
+                        let side = min(max(115, height - (showCaption ? 112 : 60)), width * 0.39, width - inset * 2 - 294)
                         HStack(spacing: 22) {
                             VStack(spacing: 6) {
                                 stage(track, side: side).frame(width: side, height: side)
-                                caption(track).frame(width: side, height: 46, alignment: .leading)
+                                if showCaption { caption(track).frame(width: side, height: 46, alignment: .leading) }
                             }
                             VStack(spacing: 0) {
                                 playbackTools(track, compact: true)
@@ -62,9 +63,9 @@ struct PlayerScreen: View {
                         Spacer(minLength: 4)
                         stage(track, side: side)
                             .frame(maxWidth: .infinity)
-                            .frame(height: showingLyrics ? max(110, height - 346) : side)
+                            .frame(height: showingLyrics ? max(110, height - (showCaption ? 346 : 300)) : side)
                         Spacer(minLength: 6)
-                        caption(track).frame(height: compact ? 46 : 60, alignment: .leading)
+                        if showCaption { caption(track).frame(height: compact ? 46 : 60, alignment: .leading) }
                         playbackTools(track, compact: compact)
                         dock(compact: compact).frame(height: compact ? 60 : 72)
                     }
@@ -229,12 +230,6 @@ struct PlayerScreen: View {
             }
             .accessibilityLabel("发现与私人电台")
             Spacer(minLength: 0)
-            Button { store.path.append(.sources) } label: {
-                Label("音源", systemImage: "slider.horizontal.3")
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 13).padding(.vertical, 7)
-                    .glassPill().frame(minHeight: 44)
-            }
             Button { search() } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(Color.midnight)
@@ -248,8 +243,8 @@ struct PlayerScreen: View {
     private func stage(_ track: Track, side: CGFloat) -> some View {
         ZStack {
             if showingLyrics {
-                LyricsView(lyrics: store.lyrics, time: preview ?? elapsed, seek: { seek($0, for: track.id) },
-                           addLyrics: { store.path.append(.lyrics(track.id)) }, returnToCover: toggleLyrics)
+                LyricsView(track: track, lyrics: store.lyrics, time: preview ?? elapsed,
+                           seek: { seek($0, for: track.id) }, returnToCover: toggleLyrics)
                     .id(track.id)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 38)))
             } else {
@@ -263,30 +258,7 @@ struct PlayerScreen: View {
     }
 
     @ViewBuilder private func caption(_ track: Track) -> some View {
-        if showingLyrics {
-            HStack(spacing: 14) {
-                Button(action: toggleLyrics) {
-                    Label("返回封面", systemImage: "chevron.left")
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(Color.polarMint)
-                        .padding(.horizontal, 13).frame(height: 35)
-                        .glassPill(.polarMint)
-                        .frame(minHeight: 44)
-                }
-                Spacer(minLength: 0)
-                if failure != nil {
-                    Button("重试播放") { store.retryPlayback() }
-                        .font(.subheadline).foregroundStyle(Color.polarMint)
-                } else {
-                    Button {
-                        store.path.append(.songInfo(track.id))
-                    } label: {
-                        Label("歌词与封面", systemImage: "wand.and.stars")
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.8))
-                            .frame(minHeight: 44)
-                    }
-                }
-            }
-        } else if let failure {
+        if let failure {
             HStack(spacing: 8) {
                 Text(failure).font(.footnote).foregroundStyle(.white.opacity(0.86))
                     .lineLimit(2).minimumScaleFactor(0.85)
@@ -338,7 +310,7 @@ struct PlayerScreen: View {
                     HStack(spacing: 5) {
                         Text(track.artist.isEmpty ? "未知歌手" : track.artist).lineLimit(1)
                         Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-                        if track.online != nil && !store.playbackLabel.isEmpty {
+                        if track.online != nil && store.downloadedLabel == nil && !store.playbackLabel.isEmpty {
                             Text(store.switchingQuality ? "正在切换音质…" : store.playbackLabel).font(.caption).lineLimit(1)
                                 .foregroundStyle(Color.polarMint).minimumScaleFactor(0.8)
                         }
@@ -347,7 +319,7 @@ struct PlayerScreen: View {
             }
             Spacer(minLength: 0)
             Menu {
-                Picker("播放音质", selection: Binding(
+                Picker("默认在线音质", selection: Binding(
                     get: { store.settings.quality },
                     set: { value in var config = store.settings; config.quality = value; store.configure(config) }
                 )) {
@@ -358,7 +330,8 @@ struct PlayerScreen: View {
             } label: {
                 HStack(spacing: 5) {
                     if store.cached { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.polarMint) }
-                    Text(track.online == nil ? "本地" : store.settings.quality.name)
+                    Text(track.online == nil ? "本地" : (store.downloadedLabel ?? store.settings.quality.name))
+                        .lineLimit(1).minimumScaleFactor(0.8)
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
                 }
                 .font(.footnote.weight(.semibold))
@@ -367,6 +340,7 @@ struct PlayerScreen: View {
                 .frame(minHeight: 44)
             }
             .buttonStyle(PlayerPressStyle(haptic: true))
+            .layoutPriority(1)
             .accessibilityLabel("音质设置，\(store.playbackLabel)")
         }
     }

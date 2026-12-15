@@ -27,6 +27,7 @@ extension MusicLibrary {
         for _ in 0..<count {
             guard let item = track(cursor.advance(automatic: automatic)) else { return nil }
             if station != nil && isDisliked(item) { continue }
+            if station == .dj && !DJSelection.accepts(item) { continue }
             if station == .favorites && !isFavorite(item) { continue }
             if let offlineCache, item.online != nil, !offlineCache.contains(item.id) { continue }
             return item
@@ -84,6 +85,7 @@ extension MusicLibrary {
                 item = candidate.online.flatMap { byKey[$0.key] }
                     ?? matches.first { SongMatch.sameRecording($0, candidate) } ?? candidate
             }
+            if mode == .dj && (!DJSelection.accepts(candidate) || !DJSelection.accepts(item)) { continue }
             guard !isDisliked(item), !(mode == .favorites && !isFavorite(item)),
                   !matches.contains(where: { isDisliked($0) && SongMatch.sameRecording($0, candidate) }),
                   seenIDs.insert(item.id).inserted else { continue }
@@ -93,7 +95,8 @@ extension MusicLibrary {
             pool.append(item)
         }
         let eligible = Set(pool.map(\.id))
-        let ranked = RecommendationEngine.rank(known + pool, stats: stats, now: now, taste: taste)
+        let profile = mode == .dj ? known.filter(DJSelection.accepts) : known
+        let ranked = RecommendationEngine.rank(profile + pool, stats: stats, now: now, taste: taste)
         var familiar = [RadioChoice](), fresh = [RadioChoice](), deferred = [RadioChoice]()
         for entry in ranked where eligible.contains(entry.id) {
             let history = stats[entry.id] ?? ListeningStats()

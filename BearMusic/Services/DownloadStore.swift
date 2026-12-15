@@ -16,11 +16,13 @@ final class DownloadStore: ObservableObject {
         let format: String
         let bytes: Int
         let date: Date
+        var duration: Double?
     }
 
     struct Job: Identifiable {
         var id: UUID { track.id }
         let track: Track
+        let requested: SoundQuality
         fileprivate let token = UUID()
         var bytes = 0
         var total: Int?
@@ -49,13 +51,27 @@ final class DownloadStore: ObservableObject {
         items = files.load()
     }
 
+    /// Receipts written before 0.4.1 have no duration. Use the library without rewriting them.
+    func restoreDurations(from library: MusicLibrary) {
+        for i in items.indices where items[i].duration == nil {
+            items[i].duration = library.track(items[i].id)?.duration
+        }
+    }
+
     func item(for track: Track) -> Item? {
-        items.first { $0.id == track.id || $0.songKey == track.online?.key }
+        if let direct = items.first(where: { $0.id == track.id || $0.songKey == track.online?.key }),
+           files.url(for: direct) != nil { return direct }
+        guard track.online != nil else { return nil }
+        return items.first {
+            SongMatch.sameRecording(track, title: $0.title, artist: $0.artist, duration: $0.duration ?? 0)
+                && files.url(for: $0) != nil
+        }
     }
 
     func job(for track: Track) -> Job? {
         jobs.first { job in
-            job.id == track.id || (track.online != nil && job.track.online?.key == track.online?.key)
+            job.id == track.id || (track.online != nil && (job.track.online?.key == track.online?.key ||
+                SongMatch.sameRecording(job.track, track)))
         }
     }
 
@@ -73,20 +89,20 @@ final class DownloadStore: ObservableObject {
 
     func audio(for id: UUID) -> ResolvedAudio? {
         guard let item = items.first(where: { $0.id == id }), let url = files.url(for: item) else { return nil }
-        return ResolvedAudio(url: url, quality: item.quality, source: item.source, cached: true)
+        return ResolvedAudio(url: url, quality: item.quality, source: item.source, cached: true, downloaded: true)
     }
 
-    func start(_ track: Track, resolve: @escaping @MainActor (Track) async throws -> ResolvedAudio) {
+    func start(_ track: Track, quality: SoundQuality = .exhigh, resolve: @escaping @MainActor (Track) async throws -> ResolvedAudio) {
         guard track.online != nil else { message = "这首歌已保存在本机。"; return }
-        if let item = item(for: track) {
-            if files.url(for: item) != nil { return }
-            remove(item.id)
+        guard item(for: track) == nil else { return }
+        if let stale = items.first(where: { $0.id == track.id || $0.songKey == track.online?.key }) {
+            remove(stale.id)
         }
         let existing = job(for: track)
         if let existing, existing.error == nil { return }
         guard tasks.count < 3 else { message = "已有 3 首歌正在下载，请稍后再试。"; return }
         if let existing { cancel(existing.id) }
-        let job = Job(track: track)
+        let job = Job(track: track, requested: quality)
         jobs.insert(job, at: 0)
         let id = job.id
         tasks[id] = Task { [weak self, files] in
@@ -116,6 +132,15 @@ final class DownloadStore: ObservableObject {
                 self.tasks[id] = nil
                 if Task.isCancelled || error is CancellationError {
                     self.jobs.remove(at: index)
+                } else if let network = error as? URLError {
+                    switch network.code {
+                    case .cannotFindHost, .dnsLookupFailed:
+                        self.jobs[index].error = LXError.dns.localizedDescription
+                    case .timedOut:
+                        self.jobs[index].error = "下载连接超时，请稍后重试。"
+                    default:
+                        self.jobs[index].error = "下载连接失败，请检查网络后重试。"
+                    }
                 } else if error is DownloadFailure || error is PlaybackResolver.Failure ||
                           error is LXError || error is AudioEndpoint.Failure {
                     self.jobs[index].error = error.localizedDescription
@@ -273,7 +298,8 @@ private struct DownloadFiles: Sendable {
             try Task.checkCancellation()
             try excludeFromBackup(file)
             let item = Item(id: track.id, title: track.title, artist: track.artist, songKey: song.key,
-                            quality: audio.quality, source: audio.source, format: format, bytes: bytes, date: Date())
+                            quality: audio.quality, source: audio.source, format: format, bytes: bytes, date: Date(),
+                            duration: track.duration)
             let receipt = scratch.appendingPathComponent("Receipt.json")
             let data = try JSONEncoder().encode(item)
             guard data.count <= 65_536 else { throw DownloadFailure.badSource }
@@ -351,6 +377,7 @@ private final class DownloadTransfer: NSObject, URLSessionDataDelegate, @uncheck
     private var bytes = 0
     private var reported = 0
     private var failure: Error?
+    private var redirects = 0
 
     private init(output: FileHandle, limit: Int, transport: LXTransport,
                  progress: @escaping DownloadFiles.Progress, done: AsyncThrowingStream<Void, Error>.Continuation) {
@@ -378,13 +405,21 @@ private final class DownloadTransfer: NSObject, URLSessionDataDelegate, @uncheck
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        guard let target = request.url else { completionHandler(nil); return }
-        Task { [transport] in
-            guard let url = try? await transport.checkedURL(target.absoluteString) else {
+        guard redirects < 3 else {
+            done.finish(throwing: LXError.blocked)
+            completionHandler(nil)
+            return
+        }
+        redirects += 1
+        Task { [transport, done] in
+            do {
+                let url = try await transport.checkedRedirect(response)
+                completionHandler(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+            } catch {
+                // Report the policy or DNS error before URLSession surfaces the declined 3xx.
+                done.finish(throwing: error)
                 completionHandler(nil)
-                return
             }
-            completionHandler(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
         }
     }
 

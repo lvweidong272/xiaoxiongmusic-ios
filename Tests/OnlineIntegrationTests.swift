@@ -204,6 +204,48 @@ final class OnlineIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testDownloadReusesMatchingStreamButHonorsExplicitHigherQuality() async throws {
+        let track = song("wy", id: "42")
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let playing = ResolvedAudio(url: URL(string: "https://audio.example.org/live.mp3")!,
+                                    quality: "exhigh", source: "wy", cached: false)
+        var config = SourceConfig()
+        config.quality = .standard
+        let reused = try await PlaybackResolver.find(track, config: config, lx: lx, constrained: false,
+            offline: false, downloadQuality: .exhigh, playing: playing, cloud: { _, _ in
+                XCTFail("Should reuse the verified final URL")
+                return .unknown
+            }) { url in XCTFail("No new probe needed"); return url }
+        XCTAssertEqual(reused.url, playing.url)
+        let better = try XCTUnwrap(URL(string: "https://audio.example.org/lossless.flac"))
+        let fresh = try await PlaybackResolver.find(track, config: config, lx: lx, constrained: false,
+            offline: false, downloadQuality: .lossless, playing: playing, cloud: { _, low in
+                XCTAssertFalse(low)
+                return .available(better, .lossless)
+            }) { $0 }
+        XCTAssertEqual(fresh.url, better)
+        XCTAssertEqual(fresh.quality, "lossless")
+        XCTAssertEqual(config.quality, .standard)
+    }
+
+    @MainActor
+    func testDownloadDNSFailureDoesNotBecomeARestrictedSong() async throws {
+        let transport = LXTransport(isPublicHost: { _ in throw LXError.dns }, send: { _ in
+            XCTFail("Do not send before successful resolution")
+            throw LXError.failed
+        })
+        let lx = LXSource(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        var config = SourceConfig()
+        config.lines = config.lines.filter { $0.id == "kw" }
+        config.audioEndpoint = "https://service.example.org/v1/music/resolve-url"
+        do {
+            _ = try await PlaybackResolver.find(song("kw"), config: config, lx: lx, constrained: false,
+                offline: false, downloadQuality: .lossless, endpointTransport: transport)
+            XCTFail("DNS failed")
+        } catch LXError.dns {}
+    }
+
+    @MainActor
     func testLXQualitySelectionAndFallbackAfterInvalidAudio() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

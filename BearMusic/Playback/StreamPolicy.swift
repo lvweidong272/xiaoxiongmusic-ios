@@ -17,7 +17,7 @@ struct StreamPolicy {
     }
 
     static func accepts(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "https" && url.host?.isEmpty == false
+        url.scheme?.lowercased() == "https" && url.host?.isEmpty == false && url.user == nil && url.password == nil
     }
 
     /// An address prepared on Wi-Fi is no longer a usable preload after the

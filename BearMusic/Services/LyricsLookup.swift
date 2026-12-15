@@ -43,7 +43,46 @@ struct LyricCandidate: Identifiable, Sendable {
 /// Read-only lyric matching. Automatic repair needs an ID or a verified recording.
 /// Only a listener can apply a different cut or a manually edited query.
 enum LyricsLookup {
-    typealias Fetch = MetadataRepair.Fetch
+    private typealias Fetch = @Sendable (URL, Int) async -> Data?
+    enum Issue: Sendable, Equatable {
+        case unavailable, noMatch
+
+        var message: String {
+            switch self {
+            case .unavailable: return "在线词库暂时繁忙或网络超时，已保留原有资料，请稍后再试或直接粘贴 LRC"
+            case .noMatch: return "未找到带时间标记的匹配歌词（常见于纯音乐、DJ/Live 混音或歌名带多余括号/后缀），已保留原有资料"
+            }
+        }
+    }
+
+    struct Outcome: Sendable {
+        let choices: [LyricCandidate]
+        let issue: Issue?
+    }
+
+    // Each lookup owns this state. Concurrent catalog requests can fail independently.
+    private actor Availability {
+        private(set) var failed = false
+        func markFailed() { failed = true }
+    }
+
+    static func simplifiedTitle(_ original: String) -> String {
+        var title = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = [
+            #"\s*[\(（\[【{「][^\)）\]】}」]*[\)）\]】}」]\s*$"#,
+            #"(?i)(?:[\s\-–—_·]+|(?<=[\p{Han}]))(?:feat\.?|ft\.?|featuring|dj|live|remix|mix|remaster(?:ed)?|现场版|现场|混音版|完整版|伴奏版|加长版)(?:版|版本)?(?:[\s\-–—_·].*)?$"#
+        ]
+        while true {
+            let before = title
+            for pattern in suffixes {
+                title = title.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            }
+            title = title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—_·")))
+            if title.isEmpty { return before }
+            if title == before { return title }
+        }
+    }
+
     typealias Update = @MainActor @Sendable ([LyricCandidate]) -> Void
     private typealias Object = [String: Any]
 
@@ -65,18 +104,43 @@ enum LyricsLookup {
     }
 
     static func automatic(_ track: Track, activeSources: [String],
-                          fetch: @escaping Fetch = { await MetadataHTTP.fetch($0, limit: $1) }) async -> LyricCandidate? {
-        guard !Task.isCancelled else { return nil }
-        let query = Query(track: track, title: track.title, artist: track.artist)
-        return await lookup(query, sources: activeSources, manual: false, update: nil, fetch: fetch).first
+                          fetch: @escaping MetadataRepair.Fetch = { try await MetadataHTTP.fetch($0, limit: $1) }) async -> LyricCandidate? {
+        await outcome(track, title: track.title, artist: track.artist, activeSources: activeSources,
+                      manual: false, fetch: fetch).choices.first
     }
 
     static func search(_ track: Track, title: String, artist: String, activeSources: [String],
                        update: Update? = nil,
-                       fetch: @escaping Fetch = { await MetadataHTTP.fetch($0, limit: $1) }) async -> [LyricCandidate] {
+                       fetch: @escaping MetadataRepair.Fetch = { try await MetadataHTTP.fetch($0, limit: $1) }) async -> [LyricCandidate] {
+        await outcome(track, title: title, artist: artist, activeSources: activeSources,
+                      manual: true, update: update, fetch: fetch).choices
+    }
+
+    static func outcome(_ track: Track, title: String, artist: String, activeSources: [String],
+                        manual: Bool, update: Update? = nil,
+                        fetch: @escaping MetadataRepair.Fetch = { try await MetadataHTTP.fetch($0, limit: $1) }) async -> Outcome {
         let query = Query(track: track, title: title, artist: artist)
-        guard query.valid, !Task.isCancelled else { return [] }
-        return await lookup(query, sources: activeSources, manual: true, update: update, fetch: fetch)
+        guard !Task.isCancelled, !manual || query.valid else { return Outcome(choices: [], issue: nil) }
+        let availability = Availability()
+        let choices = await lookup(query, sources: activeSources, manual: manual, update: update,
+                                   availability: availability) { url, limit in
+            do {
+                let data = try await fetch(url, limit)
+                if let data, data.first == 123,
+                   let body = (try? JSONSerialization.jsonObject(with: data)) as? Object,
+                   ["405", "408", "429", "503"].contains(String(describing: body["code"] ?? "")) {
+                    await availability.markFailed()
+                    return nil
+                }
+                return data
+            } catch {
+                if !Task.isCancelled { await availability.markFailed() }
+                return nil
+            }
+        }
+        let failed = await availability.failed
+        let issue: Issue? = choices.isEmpty && !Task.isCancelled ? (failed ? .unavailable : .noMatch) : nil
+        return Outcome(choices: choices, issue: issue)
     }
 
     private struct Query: Sendable {
@@ -131,7 +195,7 @@ enum LyricsLookup {
     }
 
     private static func lookup(_ query: Query, sources: [String], manual: Bool,
-                               update: Update?, fetch: @escaping Fetch) async -> [LyricCandidate] {
+                               update: Update?, availability: Availability, fetch: @escaping Fetch) async -> [LyricCandidate] {
         let deadline = ContinuousClock.now.advanced(by: .seconds(manual ? 14 : 12))
         let original = query.track
         var found: [LyricCandidate] = []
@@ -140,6 +204,7 @@ enum LyricsLookup {
                 group.addTask { await direct(original, match: .original, fetch: fetch) }
                 group.addTask {
                     try? await Task.sleep(for: .seconds(4))
+                    if !Task.isCancelled { await availability.markFailed() }
                     return nil
                 }
                 defer { group.cancelAll() }
@@ -162,6 +227,7 @@ enum LyricsLookup {
         await withTaskGroup(of: [LyricCandidate]?.self) { group in
             group.addTask {
                 try? await Task.sleep(until: deadline, clock: .continuous)
+                if !Task.isCancelled { await availability.markFailed() }
                 return nil
             }
             defer { group.cancelAll() }

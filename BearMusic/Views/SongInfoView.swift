@@ -9,7 +9,6 @@ struct SongInfoView: View {
     @State private var artist: String
     @State private var album: String
     @State private var genre: String
-    @State private var photo: PhotosPickerItem?
     @State private var changingPhoto = false
     @State private var hasLyrics = false
 
@@ -36,11 +35,11 @@ struct SongInfoView: View {
                         Text(track.title).font(.headline).lineLimit(2)
                         Text(track.artist.isEmpty ? "未知歌手" : track.artist)
                             .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                        PhotosPicker(selection: $photo, matching: .images) {
-                            Label(changingPhoto ? "正在设置封面" : "从照片选封面", systemImage: "photo")
-                                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
-                        }.disabled(changingPhoto)
+                        CoverPicker(track: track, saving: $changingPhoto)
                     }
+                }
+                if let problem = store.lyricProblem, problem.id == track.id {
+                    LyricRecovery(track: track, issue: problem.issue, showCover: false)
                 }
                 VStack(spacing: 0) {
                     Button { store.path.append(.lyrics(track.id)) } label: {
@@ -122,19 +121,6 @@ struct SongInfoView: View {
             if album == before.album { album = after.album }
             if genre == (before.genre ?? "") { genre = after.genre ?? "" }
         }
-        .task(id: photo) {
-            guard let photo else { return }
-            changingPhoto = true
-            defer { changingPhoto = false }
-            do {
-                guard let data = try await photo.loadTransferable(type: Data.self) else {
-                    throw AudioImporter.Problem.unreadable
-                }
-                try await store.saveCover(data, for: track)
-            } catch {
-                if !Task.isCancelled { store.message = "未能设置封面。请选择 15 MB 以内的图片。" }
-            }
-        }
         .alert("歌曲资料", isPresented: Binding(
             get: { store.path.last == .songInfo(track.id) && store.message != nil },
             set: { if !$0 { store.message = nil } }
@@ -150,5 +136,37 @@ struct SongInfoView: View {
 
     private func updateLyrics() {
         hasLyrics = FileManager.default.fileExists(atPath: LibraryFiles.lyricsURL(for: track).path)
+    }
+}
+
+struct CoverPicker: View {
+    let track: Track
+    @Binding var saving: Bool
+    @EnvironmentObject private var store: MusicStore
+    @State private var photo: PhotosPickerItem?
+    @State private var failed = false
+
+    var body: some View {
+        PhotosPicker(selection: $photo, matching: .images) {
+            Label(saving ? "正在设置封面" : "相册选封面", systemImage: "photo")
+                .font(.subheadline.weight(.medium)).frame(minHeight: 44)
+        }
+        .disabled(saving)
+        .task(id: photo) {
+            guard let photo else { return }
+            saving = true
+            defer { saving = false }
+            do {
+                guard let data = try await photo.loadTransferable(type: Data.self) else {
+                    throw AudioImporter.Problem.unreadable
+                }
+                try await store.saveCover(data, for: track)
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+        .alert("未能设置封面，请选择 15 MB 以内的图片。", isPresented: $failed) {
+            Button("好", role: .cancel) {}
+        }
     }
 }

@@ -120,13 +120,17 @@ struct SourceConfig: Equatable, Codable, Sendable {
 
 enum SongMatch {
     static func sameRecording(_ a: Track, _ b: Track) -> Bool {
-        guard a.duration > 0, b.duration > 0,
-              abs(a.duration - b.duration) <= min(4, min(a.duration, b.duration) * 0.035) else { return false }
-        let title = compact(a.title)
-        guard !title.isEmpty, title == compact(b.title) else { return false }
-        let performers = artists(a.artist)
+        sameRecording(a, title: b.title, artist: b.artist, duration: b.duration)
+    }
+
+    static func sameRecording(_ track: Track, title: String, artist: String, duration: Double) -> Bool {
+        guard track.duration > 0, duration > 0,
+              abs(track.duration - duration) <= min(4, min(track.duration, duration) * 0.035) else { return false }
+        let name = compact(track.title)
+        guard !name.isEmpty, name == compact(title) else { return false }
+        let performers = artists(track.artist)
         guard !performers.isEmpty, performers.isDisjoint(with: ["未知歌手", "unknown", "unknownartist"]) else { return false }
-        return performers == artists(b.artist)
+        return performers == artists(artist)
     }
 
     private static func compact(_ s: String) -> String {

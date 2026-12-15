@@ -551,14 +551,14 @@ private enum RadioMood: String, CaseIterable {
     case dance = "电子舞曲"
     case disco = "复古迪斯科"
     case run = "夜跑"
-    case jazz = "松弛爵士"
+    case jazz = "律动爵士"
 
     var symbol: String {
         switch self {
         case .dance: return "waveform"
         case .disco: return "opticaldisc"
         case .run: return "figure.run"
-        case .jazz: return "moon.stars.fill"
+        case .jazz: return "music.quarternote.3"
         }
     }
 

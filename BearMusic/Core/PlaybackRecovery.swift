@@ -29,6 +29,7 @@ struct PlaybackRecovery: Sendable {
             if failedTracks.contains(next.id) { continue }
             if let available, next.online != nil, !available.contains(next.id) { continue }
             if station != nil && library.isDisliked(next) { continue }
+            if station == .dj && !DJSelection.accepts(next) { continue }
             if station == .favorites && !library.isFavorite(next) { continue }
             failedURLs.removeAll()
             failedSources.removeAll()

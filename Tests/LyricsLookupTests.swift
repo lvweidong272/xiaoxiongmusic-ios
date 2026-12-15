@@ -1,6 +1,10 @@
 import Foundation
 import XCTest
+#if SWIFT_PACKAGE
+@testable import BearCore
+#else
 @testable import BearMusic
+#endif
 
 final class LyricsLookupTests: XCTestCase {
     private let recordingHash = String(repeating: "A", count: 32)
@@ -12,6 +16,37 @@ final class LyricsLookupTests: XCTestCase {
         if let source { track.online = OnlineSong(source: source, songID: source == "kg" ? recordingHash : "1234") }
         track.genre = "民谣"
         return track
+    }
+
+    func testSimplificationOnlyChangesTheSearchTerm() async {
+        for title in ["纸飞机 (Live) 【演唱会】", "纸飞机 - DJ 版", "纸飞机（电影版） feat. 元月",
+                      "纸飞机Live版", "纸飞机 [Remix]", "纸飞机 ft. A"] {
+            XCTAssertEqual(LyricsLookup.simplifiedTitle(title), "纸飞机", title)
+        }
+        for title in ["Alive", "DJ Shadow", "Live Forever", "（序曲）", "纸飞机"] {
+            XCTAssertEqual(LyricsLookup.simplifiedTitle(title), title)
+        }
+    }
+
+    func testFailuresKeepNetworkAndNoMatchSeparate() async {
+        let track = song()
+        for code in [408, 429, 503] {
+            let result = await LyricsLookup.outcome(track, title: track.title, artist: track.artist,
+                                                    activeSources: [], manual: true, fetch: { _, _ in
+                if code == 408 { throw URLError(.timedOut) }
+                if code == 429 { throw CatalogSearch.Failure.rateLimited }
+                return Data(#"{"code":503}"#.utf8)
+            })
+            XCTAssertEqual(result.issue, .unavailable)
+        }
+        let empty = await MetadataRepair.repair(track, needsLyrics: true, needsCover: false,
+                                                allowLookup: true) { _, _ in Data("[]".utf8) }
+        XCTAssertEqual(empty.lyricIssue, .noMatch)
+        let timeout = await MetadataRepair.repair(track, needsLyrics: true, needsCover: false,
+                                                  allowLookup: true) { _, _ in throw URLError(.timedOut) }
+        XCTAssertEqual(timeout.lyricIssue, .unavailable)
+        XCTAssertEqual(timeout.track, track)
+        XCTAssertNil(timeout.lyrics)
     }
 
     func testTraditionalChineseMultipleArtistsAndEditionChecks() async {

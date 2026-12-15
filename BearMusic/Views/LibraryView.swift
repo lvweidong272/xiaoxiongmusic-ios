@@ -274,6 +274,19 @@ private struct LibraryScreen: View {
         }
         .padding(.vertical, 6)
         .libraryRow()
+        Button { store.path.append(.sources) } label: {
+            HStack {
+                Label("音源与播放", systemImage: "slider.horizontal.3")
+                    .font(.headline).foregroundStyle(Color.polarMint)
+                Spacer()
+                Text(store.settings.quality.name).font(.subheadline).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 15).frame(minHeight: 56)
+            .glassCard(.polarMint, radius: 16)
+        }
+        .buttonStyle(PlayerPressStyle(pressedScale: 0.97))
+        .libraryRow()
         Button { pickingFiles = true } label: {
             Label("导入本地音乐和同名 LRC 歌词", systemImage: "folder.badge.plus")
                 .font(.subheadline.weight(.medium)).frame(maxWidth: .infinity, minHeight: 52)

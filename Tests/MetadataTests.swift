@@ -3,7 +3,11 @@ import XCTest
 #if canImport(UIKit)
 import UIKit
 #endif
+#if SWIFT_PACKAGE
+@testable import BearCore
+#else
 @testable import BearMusic
+#endif
 
 final class MetadataTests: XCTestCase {
     private func song(_ source: String? = nil) -> Track {
