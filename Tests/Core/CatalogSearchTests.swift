@@ -13,6 +13,19 @@ final class CatalogSearchTests: XCTestCase {
         return track
     }
 
+    func testAutomaticChecksRespectNetworkBudgetAndStableVerifiedRanking() {
+        let songs = (1...20).map { searchHit("wy", $0) }
+        for (limited, limit) in [(true, 8), (false, 16)] {
+            let batch = PlaybackCheckBatch.automatic(in: [songs[0]] + songs, limited: limited)
+            XCTAssertEqual(batch.map(\.id), songs.prefix(limit).map(\.id))
+        }
+        let playable = ["wy:4": "wy", "wy:2": "kw"]
+        let result = PlaybackCheckBatch.ranked(Array(songs.prefix(5)), playable: playable)
+        XCTAssertEqual(result.compactMap { $0.online?.key }, ["wy:2", "wy:4", "wy:1", "wy:3", "wy:5"])
+        XCTAssertEqual(result.map { PlaybackCheckBatch.isVerified($0, playable: playable) }, [true, true, false, false, false])
+        XCTAssertEqual(PlaybackCheckBatch.ranked(songs, playable: [:]).map(\.id), songs.map(\.id))
+    }
+
     func testPlayableBatchesReachEveryCatalogWithoutRepeatingTheDirectOne() {
         let ids = ["wy", "kw", "kg", "tx", "qs"]
         let results = (0..<5).flatMap { index in ids.map { searchHit($0, index) } }

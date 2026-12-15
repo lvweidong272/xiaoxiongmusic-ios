@@ -360,7 +360,7 @@ private actor SearchCursors {
     }
 }
 
-/// Rank local text only. A fuzzy hit never establishes recording identity or playback rights.
+/// A text hit never establishes recording identity or playback rights.
 enum MusicSearch {
     private static let cache: NSCache<NSString, NSArray> = {
         let cache = NSCache<NSString, NSArray>()
@@ -423,6 +423,18 @@ enum MusicSearch {
             return max(direct, (romanizations(text).map(scoreKey).max() ?? 0) - 8)
         }
 
+        var allowsOnlineSuggestions: Bool {
+            !term.isEmpty && (!roman || term.count >= 2)
+        }
+
+        // Online matches must be contiguous. Keep the looser ordered-gap search local.
+        func matchesSuggestion(_ value: String) -> Bool {
+            guard !term.isEmpty else { return false }
+            if compact(value).contains(term) { return true }
+            guard roman, value.utf8.contains(where: { $0 >= 128 }) else { return false }
+            return romanizations(value).contains { term.count == 2 ? $0.hasPrefix(term) : $0.contains(term) }
+        }
+
         func ranked<T>(_ values: [T], fields: (T) -> [String]) -> [T] {
             guard !term.isEmpty else { return values }
             var results = [(T, Int)]()
@@ -436,10 +448,34 @@ enum MusicSearch {
     }
 
     struct Suggestion: Identifiable, Sendable {
-        enum Origin: Sendable { case history, library, online }
+        enum Origin: Sendable { case history, library, song, artist }
         let text: String
         let origin: Origin
+        let detail: String?
+
+        init(text: String, origin: Origin, detail: String? = nil) {
+            self.text = text
+            self.origin = origin
+            self.detail = detail
+        }
+
         var id: String { compact(text) }
+    }
+
+    static func completions(_ text: String, local: [Suggestion], remote: [Suggestion]) -> [Suggestion] {
+        let query = Query(text)
+        var result = Array(local.prefix(8))
+        guard query.allowsOnlineSuggestions else { return result }
+        var seen = Set(result.map(\.id))
+        for item in remote {
+            if result.count == 8 { break }
+            let artist = item.origin == .song ? item.detail ?? "" : ""
+            guard query.matchesSuggestion(item.text) || query.matchesSuggestion(artist) ||
+                    (!artist.isEmpty && query.matchesSuggestion(item.text + " " + artist)),
+                  !item.id.isEmpty, seen.insert(item.id).inserted else { continue }
+            result.append(item)
+        }
+        return result
     }
 
     // A nonisolated async call keeps romanization off the UI executor while
@@ -463,10 +499,9 @@ enum MusicSearch {
             }
         }
         append(query.ranked(history) { [$0] }, .history, count: 3)
-        let fields = library.flatMap { [$0.title, $0.artist, $0.album] }
+        let fields = library.flatMap { [$0.title, $0.artist] }
         append(query.ranked(fields) { [$0] }, .library, count: 4)
-        append(remote, .online, count: 6)
-        return output
+        return completions(text, local: output, remote: remote.map { Suggestion(text: $0, origin: .song) })
     }
 
     static func alternative(_ text: String) -> String? {

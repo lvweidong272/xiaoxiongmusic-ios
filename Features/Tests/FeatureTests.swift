@@ -316,6 +316,42 @@ final class ListeningExperienceTests: XCTestCase {
         XCTAssertNil(MusicSearch.alternative("夜曲"))
     }
 
+    func testSingleRomanInputStaysLocalAndNeverUsesSuggestionPool() async throws {
+        for term in ["n", "N", "7", " n ", "！"] {
+            let candidates = try await CatalogSearch.suggestionCandidates(term, using: CatalogRequests()) { _ in
+                XCTFail("Unexpected suggestion request for \(term)")
+                return Data()
+            }
+            XCTAssertTrue(candidates.isEmpty)
+        }
+        XCTAssertEqual(MusicSearch.suggestions("n", history: ["Night"], library: [], remote: ["Noise"]).map(\.text), ["Night"])
+    }
+
+    func testOnlyRelevantSongsAndArtistsReachCompletions() async throws {
+        let json = #"""
+        {"code":200,"result":{
+          "songs":[{"name":"难得有情人","artists":[{"name":"关淑怡"}]},{"name":"无关歌曲","ar":[{"name":"配角"}]}],
+          "artists":[{"name":"关淑怡"},{"name":"陌生歌手"}],
+          "albums":[{"name":"关淑怡精选"}],"playlists":[{"name":"关淑怡写作业必备歌单"}],
+          "allMatch":[{"keyword":"关淑怡打游戏bgm"}]
+        }}
+        """#
+        for term in ["淑", "gsY", "guanshu"] {
+            let remote = try await CatalogSearch.suggestionCandidates(term, using: CatalogRequests()) { _ in Data(json.utf8) }
+            XCTAssertEqual(remote.count, 4)
+            let items = MusicSearch.completions(term, local: [], remote: remote)
+            XCTAssertEqual(items.map(\.text), ["难得有情人", "关淑怡"])
+            XCTAssertEqual(items.map(\.origin), [.song, .artist])
+            XCTAssertEqual(items.compactMap(\.detail), ["关淑怡", "歌手"])
+        }
+        let songs = (0..<12).map { MusicSearch.Suggestion(text: "问候\($0)", origin: .song) }
+        let history = MusicSearch.suggestions("问", history: ["问候0"], library: [])
+        let result = MusicSearch.completions("问", local: history, remote: songs)
+        XCTAssertEqual(result.count, 8)
+        XCTAssertEqual(Set(result.map(\.id)).count, 8)
+        XCTAssertEqual(result.first?.origin, .history)
+    }
+
     func testRemoteCompletionUsesOnlyHTTPSAndDeduplicates() async throws {
         let suggestions = try await CatalogSearch.suggestions("夜&雨") { request in
             let url = try XCTUnwrap(request.url)

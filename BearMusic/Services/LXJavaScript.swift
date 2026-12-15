@@ -99,17 +99,44 @@ enum LXJavaScript {
             const buffer = Object.freeze({
                 from(value, encoding = 'utf8') {
                     if (typeof value !== 'string') return new Uint8Array(value);
+                    encoding = String(encoding).toLowerCase().replace('utf-8', 'utf8');
                     if (encoding === 'base64') return Uint8Array.from(atob(value), c => c.charCodeAt(0));
                     if (encoding === 'hex') return Uint8Array.from(value.match(/../g) || [], pair => parseInt(pair, 16));
                     return new TextEncoder().encode(value);
                 },
                 bufToString(bytes, encoding = 'utf8') {
                     const data = new Uint8Array(bytes);
+                    encoding = String(encoding).toLowerCase().replace('utf-8', 'utf8');
                     if (encoding === 'hex') return Array.from(data, n => n.toString(16).padStart(2, '0')).join('');
                     if (encoding === 'base64') return btoa(Array.from(data, n => String.fromCharCode(n)).join(''));
                     return new TextDecoder().decode(data);
                 }
             });
+            let inflating = false;
+            async function inflate(input) {
+                const limit = 1048576;
+                if (inflating || !(input instanceof ArrayBuffer || ArrayBuffer.isView(input)) ||
+                    input.byteLength > limit) throw new Error('Invalid inflate input');
+                inflating = true;
+                try {
+                    const reader = new Blob([input]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+                    const output = new Uint8Array(limit);
+                    let length = 0;
+                    while (true) {
+                        const chunk = await reader.read();
+                        if (chunk.done) return output.slice(0, length);
+                        if (chunk.value.byteLength > limit - length) {
+                            await reader.cancel();
+                            throw new Error('Inflate limit exceeded');
+                        }
+                        output.set(chunk.value, length);
+                        length += chunk.value.byteLength;
+                    }
+                } finally {
+                    inflating = false;
+                }
+            }
+            const zlib = typeof DecompressionStream === 'function' ? Object.freeze({ inflate }) : undefined;
             // RFC 1321, for LX metadata compatibility only. The worker has no
             // network or native crypto bridge. Both words and length are little-endian.
             const shifts = [7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21];
@@ -232,20 +259,20 @@ enum LXJavaScript {
                         const result = await handler(action);
                         if (action.action === 'musicUrl') {
                             const text = typeof result === 'string' ? result : result?.url;
-                            return typeof text === 'string' ? finish({ kind: 'audio', text }) : fail();
+                            return finish({ kind: 'audio', text: typeof text === 'string' ? text : '' });
                         }
                         const text = typeof result === 'string' ? result : result?.lyric || result?.lxlyric;
                         finish({ kind: 'lyrics', text: typeof text === 'string' ? text : '' });
                     }).catch(fail);
                 };
-                const utils = Object.freeze({ buffer, crypto: Object.freeze({
+                const utils = Object.freeze({ buffer, zlib, crypto: Object.freeze({
                     md5, aesEncrypt,
                     randomBytes: size => random(new Uint8Array(Math.min(65536, size)))
                 }) });
                 const currentScriptInfo = Object.freeze({ ...metadata, rawScript: script });
-                const lx = Object.freeze({ EVENT_NAMES, version: '1.0.0', env: 'mobile',
+                const lx = Object.freeze({ EVENT_NAMES, version: '2.0.0', env: 'mobile',
                                            currentScriptInfo, request, on, send, utils });
-                Object.defineProperty(self, 'lx', { value: lx, configurable: false });
+                Object.defineProperty(globalThis, 'lx', { value: lx, writable: false, configurable: false });
                 const result = new Function(script).call(self);
                 Promise.resolve(result).catch(fail);
             }
@@ -257,7 +284,10 @@ enum LXJavaScript {
                     if (!callback || !requests.delete(data.id)) return;
                     if (!data.response) { callback(new Error('Request failed')); return; }
                     const response = data.response;
-                    if (/^\s*[\[{]/.test(response.body) || /json/i.test(response.headers['content-type'] || '')) {
+                    response.statusCode = Number(response.statusCode);
+                    response.body ??= '';
+                    if (typeof response.body === 'string' &&
+                        (/^\s*[\[{]/.test(response.body) || /json/i.test(response.headers['content-type'] || ''))) {
                         try { response.body = JSON.parse(response.body); } catch {}
                     }
                     callback(null, response, response.body);

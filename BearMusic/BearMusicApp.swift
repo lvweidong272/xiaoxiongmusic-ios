@@ -24,6 +24,7 @@ struct BearMusicApp: App {
         WindowGroup {
             AppNavigation()
                 .environmentObject(store)
+                .onOpenURL { store.stageSourceFile($0) }
                 .preferredColorScheme(.dark)
                 .tint(.paper)
         }

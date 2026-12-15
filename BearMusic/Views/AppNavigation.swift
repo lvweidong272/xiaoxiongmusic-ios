@@ -225,6 +225,10 @@ struct AppNavigation: View {
                 }
         }
         .environmentObject(store.downloads)
+        .onChange(of: store.pendingSourceFile, initial: true) { _, file in
+            guard file != nil, store.path.last != .sources else { return }
+            store.path = [.sources]
+        }
         .modifier(DownloadFeedback(downloads: store.downloads))
         .alert("未找到可播放的版本", isPresented: Binding(
             get: { store.sourceGuide != nil },

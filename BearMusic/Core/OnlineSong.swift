@@ -14,6 +14,32 @@ struct OnlineSong: Codable, Hashable, Sendable {
 /// Preserve search rank within each group. A catalog with its own resolver must
 /// not crowd out every result that needs a matching recording on another line.
 enum PlaybackCheckBatch {
+    static func automatic(in songs: [Track], limited: Bool) -> [Track] {
+        var seen = Set<String>()
+        var batch = [Track]()
+        for track in songs {
+            guard let key = track.online?.key, seen.insert(key).inserted else { continue }
+            batch.append(track)
+            if batch.count == (limited ? 8 : 16) { break }
+        }
+        return batch
+    }
+
+    static func isVerified(_ track: Track, playable: [String: String]) -> Bool {
+        guard let key = track.online?.key else { return false }
+        return playable[key] != nil
+    }
+
+    static func ranked(_ songs: [Track], playable: [String: String]) -> [Track] {
+        guard !playable.isEmpty else { return songs }
+        var ready = [Track](), other = [Track]()
+        for song in songs {
+            if isVerified(song, playable: playable) { ready.append(song) }
+            else { other.append(song) }
+        }
+        return ready + other
+    }
+
     /// Prefer full-stream offers over unknown or explicitly restricted songs.
     /// Verify each recording only once before spending bandwidth on duplicates.
     static func suggested(in songs: [Track], offers: [String: CloudAudio], direct: Set<String>,

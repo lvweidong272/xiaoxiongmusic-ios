@@ -8,6 +8,15 @@ final class MusicStore: ObservableObject {
     let lx = LXSource()
     let downloads = DownloadStore()
     @Published var path: [AppRoute] = []
+    @Published var pendingSourceFile: URL?
+
+    func stageSourceFile(_ url: URL) {
+        guard url.isFileURL, (url.host ?? "").isEmpty, url.user == nil, url.password == nil,
+              url.port == nil, url.path.hasPrefix("/"), !url.hasDirectoryPath,
+              ["js", "json"].contains(url.pathExtension.lowercased()) else { return }
+        pendingSourceFile = url
+    }
+
     @Published private(set) var searchHistory = SearchHistory.load()
     @Published private(set) var statusNote: String?
     @Published private(set) var repairingID: UUID?

@@ -217,7 +217,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
             finish(supported.isEmpty ? .failure(LXError.incompatible) : .success(.ready(supported)))
         case "audio" where action == "musicUrl":
             guard let text = event.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                finish(.failure(LXError.failed))
+                finish(.failure(LXError.noAudio))
                 return
             }
             validation = Task { [weak self, transport] in
@@ -249,7 +249,9 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                     response = received
                 } catch {
                     guard !Task.isCancelled else { return }
-                    if let failure = LXError.networkFailure(error) { self?.requestFailure = failure }
+                    if let failure = LXError.networkFailure(error) ?? (error as? LXError), let self {
+                        self.requestFailure = (self.requestFailure ?? .unavailable).retaining(failure)
+                    }
                     response = nil
                 }
                 guard !Task.isCancelled, let self, self.result != nil else { return }
@@ -284,7 +286,7 @@ final class LXInvocation: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         // when the worker ultimately reports failure or empty lyrics.
         var outcome = output
         if case .failure(let error) = output, let requestFailure,
-           let reason = error as? LXError, reason == .failed || reason == .unavailableLyrics {
+           let reason = error as? LXError, reason == .failed || reason == .unavailableLyrics || reason == .noAudio {
             outcome = .failure(requestFailure)
         }
         #if DEBUG

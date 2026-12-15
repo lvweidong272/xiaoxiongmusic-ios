@@ -148,7 +148,12 @@ extension CatalogSearch {
 
     static func suggestions(_ term: String, using pool: CatalogRequests = CatalogSearch.requests,
                             loader: CatalogLoader? = nil) async throws -> [String] {
-        guard !term.isEmpty, term.utf8.count <= 512,
+        try await suggestionCandidates(term, using: pool, loader: loader).map(\.text)
+    }
+
+    static func suggestionCandidates(_ term: String, using pool: CatalogRequests = CatalogSearch.requests,
+                                     loader: CatalogLoader? = nil) async throws -> [MusicSearch.Suggestion] {
+        guard term.utf8.count <= 512, MusicSearch.Query(term).allowsOnlineSuggestions,
               var components = URLComponents(string: "https://music.163.com/api/search/suggest/web") else { return [] }
         components.queryItems = [URLQueryItem(name: "s", value: term)]
         guard let url = components.url else { return [] }
@@ -157,15 +162,20 @@ extension CatalogSearch {
         let root = try await catalog(request, loader: loader, suggestionPool: pool)
         try Task.checkCancellation()
         let result = object(root["result"])
-        var terms = [String](), seen = Set<String>()
-        for key in ["songs", "artists", "albums", "playlists", "allMatch"] {
+        var terms = [MusicSearch.Suggestion](), seen = Set<String>()
+        for key in ["songs", "artists"] {
             for item in (result[key] as? [Object] ?? []).prefix(8) {
-                let value = clean(text(item["name"], item["keyword"]))
-                guard !value.isEmpty, value.utf8.count <= 256, seen.insert(value.lowercased()).inserted else { continue }
-                terms.append(value)
+                let value = clean(text(item["name"]))
+                guard !value.isEmpty, value.utf8.count <= 256, seen.insert(MusicSearch.compact(value)).inserted else { continue }
+                if key == "artists" {
+                    terms.append(.init(text: value, origin: .artist, detail: "歌手"))
+                } else {
+                    let artist = clean(text(names(item["artists"] ?? item["ar"]), object(item["artist"])["name"]))
+                    terms.append(.init(text: value, origin: .song, detail: artist.isEmpty ? nil : String(artist.prefix(128))))
+                }
             }
         }
-        return Array(terms.prefix(12))
+        return terms
     }
 
     private static func rows(_ keyword: String, _ source: String, _ scope: SearchScope,

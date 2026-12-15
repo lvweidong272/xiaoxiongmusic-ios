@@ -4,7 +4,7 @@ import Foundation
 
 enum LXError: LocalizedError {
     case invalidList, tooMany
-    case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, dns, network, unavailableLyrics, busy
+    case invalidScript, incompatible, unavailable, quality, timeout, failed, blocked, dns, network, unavailableLyrics, noAudio, busy
 
     static func networkFailure(_ error: Error) -> LXError? {
         switch error {
@@ -45,6 +45,7 @@ enum LXError: LocalizedError {
         case .timeout: return "音源响应超时，请稍后重试。"
         case .network: return "音源连接失败，请检查网络或稍后重试。"
         case .failed: return "音源运行失败，请检查脚本兼容性或网络连接。"
+        case .noAudio: return "未返回可播音频。"
         case .dns: return "无法解析音源域名，请检查网络或 DNS 设置后重试。"
         case .blocked: return "仅允许不含身份信息的公网 HTTPS 地址。"
         case .unavailableLyrics: return "该音源未提供歌词。"
@@ -60,11 +61,33 @@ struct LXDefinition: Codable {
 
     init(script: String) throws {
         guard script.utf8.count <= 1_048_576 else { throw LXError.invalidScript }
-        let head = script.prefix(8_192).drop(while: { $0 == "\u{feff}" || $0.isWhitespace })
-        guard head.hasPrefix("/*"), let end = head.range(of: "*/") else { throw LXError.invalidScript }
+        // Only consume leading comments. Never trust a fake header in executable code or a line comment.
+        var head = script.prefix(8_192)
+        while !head.isEmpty {
+            head = head.drop(while: { $0 == "\u{feff}" || $0.isWhitespace })
+            if head.hasPrefix("//") {
+                head = head.drop(while: { !$0.isNewline })
+                continue
+            }
+            guard head.hasPrefix("/*") else { break }
+            head = head.dropFirst(2)
+            guard let end = head.firstRange(of: "*/") else { break }
+            let fields = Self.fields(in: head[..<end.lowerBound])
+            if fields["name"] != nil {
+                self.script = script
+                metadata = fields
+                return
+            }
+            head = head[end.upperBound...]
+        }
+        throw LXError.invalidScript
+    }
+
+    private static func fields(in block: Substring) -> [String: String] {
         var fields = [String: String]()
         let padding = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "*"))
-        for line in head[..<end.lowerBound].dropFirst(2).split(whereSeparator: \.isNewline) {
+        let body = block.first == "!" ? block.dropFirst() : block
+        for line in body.split(whereSeparator: \.isNewline) {
             let parts = line.trimmingCharacters(in: padding).split(maxSplits: 1, whereSeparator: \.isWhitespace)
             guard parts.count == 2, parts[0].hasPrefix("@") else { continue }
             let key = String(parts[0].dropFirst())
@@ -72,9 +95,7 @@ struct LXDefinition: Codable {
             let value = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty { fields[key] = String(value.prefix(key == "name" ? 64 : 512)) }
         }
-        guard fields["name"] != nil else { throw LXError.invalidScript }
-        self.script = script
-        metadata = fields
+        return fields
     }
 
     static func supported(_ declarations: [String: [String]]) -> [String: [String]] {
@@ -389,7 +410,7 @@ final class LXSource: ObservableObject {
                 do {
                     let output = try await perform(item, track, quality: quality, deadline: deadline, status: status)
                     guard .now < deadline else { throw LXError.timeout }
-                    guard case .audio(let url) = output, let actual = await verify(url) else { throw LXError.failed }
+                    guard case .audio(let url) = output, let actual = await verify(url) else { throw LXError.noAudio }
                     try Task.checkCancellation()
                     guard .now < deadline else { throw LXError.timeout }
                     guard token == generation else { throw CancellationError() }
@@ -428,7 +449,9 @@ final class LXSource: ObservableObject {
 
     // Explicitly exercise this platform only. Bypass cloud matches and the playback cache.
     func diagnose(_ platform: String) async throws -> String {
-        guard sources[platform] != nil else { return "无脚本支持" }
+        guard !scripts.isEmpty else { return "未安装脚本" }
+        guard scripts.contains(where: { $0.definition.sources[platform] != nil }) else { return "脚本未声明该平台" }
+        guard sources[platform] != nil else { return "支持该平台的脚本未开启" }
         let start = ProcessInfo.processInfo.systemUptime
         var http: Int?
         var network: LXError?
@@ -436,13 +459,20 @@ final class LXSource: ObservableObject {
             guard let sample = try await CatalogSearch.search("晴天", source: platform).first else {
                 return "目录未找到测试曲目"
             }
-            let hit = try await resolveVerified(sample, qualities: ["128k", "320k", "flac", "flac24bit"], verify: { url in
-                await PlaybackResolver.probe(url, status: { http = $0 }, report: { network = LXError.networkFailure($0) })
+            let hit = try await resolveVerified(sample, qualities: ["320k", "flac", "flac24bit", "128k"], verify: { url in
+                await PlaybackResolver.probe(url, status: { http = $0 }, report: { error in
+                    network = (network ?? .unavailable).retaining(error)
+                })
             }, status: { http = $0 })
             let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-            return "可用 · \(hit.name) · \(ms) ms"
+            let quality = ["flac": "无损", "flac24bit": "Hi-Res"][hit.quality] ?? hit.quality
+            return "可用 · \(quality) · \(hit.name) · \(ms) ms"
         } catch {
             try Task.checkCancellation()
+            let reason = (network ?? .unavailable).retaining(error)
+            if reason == .timeout { return "请求超时" }
+            if reason == .dns { return "域名解析失败" }
+            if reason == .blocked { return "被安全规则拦截（非公网 HTTPS 或非法请求头）" }
             if let http {
                 switch http {
                 case 408, 504: return "请求超时（\(http)）"
@@ -451,8 +481,11 @@ final class LXSource: ObservableObject {
                 default: return "请求失败（HTTP \(http)）"
                 }
             }
-            if let problem = network ?? LXError.networkFailure(error) { return problem.localizedDescription }
-            if error is LXError || error is CatalogSearch.Failure { return error.localizedDescription }
+            if reason == .network { return "网络连接失败" }
+            if error is CatalogSearch.Failure { return error.localizedDescription }
+            if reason == .failed, error is LXError { return "脚本运行出错" }
+            if reason == .noAudio { return "未返回可播音频" }
+            if error is LXError { return reason.localizedDescription }
             return "网络错误，请检查连接"
         }
     }

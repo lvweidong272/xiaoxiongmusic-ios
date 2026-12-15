@@ -58,6 +58,131 @@ final class LXIntegrationTests: XCTestCase {
         return item
     }
 
+    func testBoundedMetadataAfterBOMLineCommentsAndLicense() async throws {
+        for opener in ["/*", "/**", "/*!"] {
+            let text = "\u{feff}\n// /* @name 假标题 */\r\n\n/* license */\n// v2\n\(opener) @name 真实标题\n * @version 2 */"
+            let definition = try LXDefinition(script: text)
+            XCTAssertEqual(definition.metadata["name"], "真实标题")
+            XCTAssertEqual(definition.metadata["version"], "2")
+            XCTAssertEqual(definition.script, text)
+        }
+        for invalid in ["// /* @name fake */", String(repeating: "/**/", count: 2_048) + "/* @name too late */",
+                        "/* @name unclosed", "const s = '/* @name fake */';"] {
+            XCTAssertThrowsError(try LXDefinition(script: invalid))
+        }
+    }
+
+    @MainActor
+    func testV2WorkerAliasesResponsesAndDiagnosticsWithoutExecutionAtPreview() async throws {
+        let code = #"""
+        // fixture
+        /*! @name v2 */
+        const { buffer, zlib } = lx.utils;
+        if (lx.version !== '2.0.0' || globalThis.lx !== self.lx || lx !== global.lx || window.lx !== lx ||
+            self.fetch || self.XMLHttpRequest || self.document || self.indexedDB || self.caches ||
+            buffer.bufToString(buffer.from('雪', 'utf-8'), 'UTF-8') !== '雪') throw Error('worker');
+        lx.on('request', async () => {
+            if (typeof DecompressionStream === 'function') {
+                const data = await zlib.inflate(buffer.from('789ccb48cdc9c90700062c0215', 'hex'));
+                if (buffer.bufToString(data) !== 'hello') throw Error('inflate');
+                let refused = false;
+                try { await zlib.inflate(new Uint8Array(1048577)); } catch { refused = true; }
+                if (!refused) throw Error('inflate boundary');
+            }
+            return new Promise((resolve, reject) => {
+                lx.request('https://api.example.test/v2', {headers: {token: 'fixture'}}, (error, res, body) => {
+                    if (error || res.statusCode !== 200 || res.headers['content-type'] !== 'application/json' ||
+                        body !== res.body || body.ok !== true || res.headers['set-cookie']) return reject(Error('JSON'));
+                    lx.request('https://api.example.test/text', (error, res, text) => {
+                        if (error || res.body !== text || text !== 'ok') return reject(Error('text'));
+                        resolve('https://audio.example.test/test');
+                    });
+                });
+            });
+        });
+        lx.send('inited', {sources: {kw: {type:'music',actions:['musicUrl'],qualitys:['320k']}}});
+        """#
+        let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.test") }, send: { request in
+            if request.url?.lastPathComponent == "text" { return LXResponse(statusCode: 200, headers: [:], body: "ok") }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "token"), "fixture")
+            return LXResponse(statusCode: 200, headers: ["Content-Type": "application/json", "Set-Cookie": "ignored"],
+                              body: #"{"ok":true}"#)
+        })
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: transport)
+        let preview = try source.preview(code, from: nil)
+        let before = try await source.diagnose("kw")
+        XCTAssertEqual(before, "未安装脚本")
+        XCTAssertTrue(source.scripts.isEmpty)
+        try await source.install([preview], subscription: nil)
+        let missing = try await source.diagnose("qs")
+        XCTAssertEqual(missing, "脚本未声明该平台")
+        let result = try await source.resolve(track, quality: "320k")
+        XCTAssertEqual(result.host, "audio.example.test")
+    }
+
+    @MainActor
+    func testWorkerFailuresDistinguishBlockedRequestEmptyAudioAndScriptError() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = LXSource(directory: folder, transport: Self.transport)
+        try await source.install(#"""
+        /** @name 诊断测试 */
+        lx.on('request', ({info}) => {
+            if (info.type === '128k') return null;
+            if (info.type === 'flac') throw Error('fixture');
+            return new Promise((resolve, reject) => {
+                lx.request('https://api.example.test/', {headers: {Host:'invalid'}},
+                           error => error ? reject(error) : resolve(''));
+            });
+        });
+        lx.send('inited', {sources:{kw:{type:'music',actions:['musicUrl'],qualitys:['320k','128k','flac']}}});
+        """#)
+        let cases: [(String, LXError)] = [("320k", .blocked), ("128k", .noAudio), ("flac", .failed)]
+        for (quality, expected) in cases {
+            do { _ = try await source.resolve(track, quality: quality); XCTFail("Unexpected audio") }
+            catch let problem as LXError { XCTAssertEqual(problem, expected) }
+        }
+    }
+
+    func testWorkerCustomHeaderBoundariesAndCleanRedirect() async throws {
+        let fields = ["token", "sign", "key", "apikey", "api-key", "timestamp", "nonce", "client", "device",
+                      "version", "appid", "secret", "uid", "source", "platform", "Cookie", "Authorization",
+                      "x-custom", "app_key", String(repeating: "a", count: 96)]
+        let values = Dictionary(uniqueKeysWithValues: fields.map { ($0, "fixture") })
+        let transport = LXTransport(isPublicHost: { $0.hasSuffix(".example.test") }, send: { request in
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            if request.url?.host == "api.example.test" {
+                for field in fields { XCTAssertEqual(request.value(forHTTPHeaderField: field), "fixture") }
+                return LXResponse(statusCode: 302, headers: ["Location": "https://next.example.test/"], body: "")
+            }
+            XCTAssertEqual(request.url?.host, "next.example.test")
+            for field in fields { XCTAssertNil(request.value(forHTTPHeaderField: field)) }
+            return LXResponse(statusCode: 200, headers: [:], body: "ok")
+        })
+        func input(_ headers: [String: String], url: String = "https://api.example.test/") -> LXRequest {
+            LXRequest(url: url, method: "GET", headers: headers, body: nil, timeout: 1000)
+        }
+        let response = try await transport.perform(input(values), fromWorker: true)
+        XCTAssertEqual(response.body, "ok")
+        let denied = ["HOST", "Content-Length", "connection", "Keep-Alive", "Transfer-Encoding", "te", "trailer",
+                      "upgrade", "Via", "forwarded", "X-Forwarded-Host", "x_forwarded_for", "proxy-authorization",
+                      "Sec-Fetch-Site", "expect", "", "x:bad", "中文", String(repeating: "x", count: 97)]
+        var bad = denied.map { input([$0: "fixture"]) }
+        bad += [input(["token": "a\tb"]), input(["key": String(repeating: "a", count: 2_049)]),
+                input(values.merging(["other": "value"]) { a, _ in a }), input(["token": "a", "Token": "b"])]
+        for address in ["https://127.0.0.1/", "https://localhost/", "https://10.1.2.3/", "https://user@api.example.test/"] {
+            bad.append(input(["token": "fixture"], url: address))
+        }
+        for request in bad {
+            do { _ = try await transport.perform(request, fromWorker: true); XCTFail("Unexpected header or URL") }
+            catch LXError.blocked {}
+        }
+        do { _ = try await transport.perform(input(["token": "fixture"])); XCTFail("Non-worker custom header") }
+        catch LXError.blocked {}
+    }
+
     @MainActor
     func testManifestReviewMigrationPriorityAndRollback() async throws {
         let links = ["https://api.example.test/a.js", "https://api.example.test/b.js"]
@@ -138,7 +263,7 @@ final class LXIntegrationTests: XCTestCase {
         let text = try await source.lyrics(track)
         XCTAssertEqual(text, "[00:01.20]下雨天")
         let status = try await source.diagnose("qs")
-        XCTAssertEqual(status, "无脚本支持")
+        XCTAssertEqual(status, "脚本未声明该平台")
     }
 
     @MainActor

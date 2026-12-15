@@ -15,10 +15,8 @@ struct SearchView: View {
     @State private var loading = Set<String>()
     @State private var lxSources = Set<String>()
     private var supported: Set<String> { lxSources.union(["wy"]).union(store.settings.endpointSources) }
-    @State private var restricted = Set<String>()
-    @State private var checked = Set<String>()
+    @State private var checkedFirstPage = false
     @State private var playable: [String: String] = [:]
-    @State private var filtering = false
     @State private var checking: Task<Void, Never>?
     @State private var appeared = false
     @State private var completions: [MusicSearch.Suggestion] = []
@@ -390,12 +388,15 @@ struct SearchView: View {
                 Button { enter(suggestion.text); submit() } label: {
                     HStack(spacing: 12) {
                         Image(systemName: suggestion.origin == .history ? "clock" :
-                              suggestion.origin == .library ? "music.note" : "magnifyingglass")
+                              suggestion.origin == .artist ? "person" : "music.note")
                             .frame(width: 18).foregroundStyle(.secondary)
-                        Text(suggestion.text).lineLimit(1)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(suggestion.text).lineLimit(1)
+                            if let detail = suggestion.detail {
+                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
                         Spacer()
-                        Text(suggestion.origin == .history ? "最近搜索" : suggestion.origin == .library ? "本机曲库" : "在线")
-                            .font(.caption).foregroundStyle(.secondary)
                     }.frame(minHeight: 50).contentShape(Rectangle())
                 }
             }
@@ -417,12 +418,7 @@ struct SearchView: View {
                 Text("已为你展示相近结果").font(.footnote).foregroundStyle(.secondary).padding(.top, 10)
             }
             if !lines.isEmpty { searchStatus(count: songs.count) }
-            if !songs.isEmpty, lines.contains(where: { supported.contains($0.id) }) {
-                verificationBar(songs)
-            }
-            let ready = songs.filter { playable[$0.online?.key ?? ""] != nil }
-            let other = songs.filter { playable[$0.online?.key ?? ""] == nil }
-            let visible = filtering ? ready : (checking == nil ? ready + other : songs)
+            let visible = PlaybackCheckBatch.ranked(songs, playable: playable)
             ForEach(visible) { track in row(track, in: visible, matches: songs) }
             if !songs.isEmpty && (!loading.isEmpty || action.stopped) {
                 HStack(spacing: 10) {
@@ -441,76 +437,39 @@ struct SearchView: View {
         }
     }
 
-    private func verificationBar(_ songs: [Track]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 14) {
-                Button {
-                    if checking == nil { verify(songs) }
-                    else { checking?.cancel(); checking = nil }
-                } label: {
-                    HStack(spacing: 6) {
-                        if checking != nil { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "checkmark.circle") }
-                        Text(checking != nil ? "停止检测" : checked.isEmpty ? "查找可播" :
-                            checked.count >= songs.count ? "重新检测" : "再查一组")
-                    }
-                }.foregroundStyle(Color.paper)
-                Spacer()
-                if !checked.isEmpty {
-                    Button(filtering ? "显示全部" : "仅看已验证 \(playable.count)") { filtering.toggle() }
-                        .disabled(!filtering && playable.isEmpty)
-                }
-            }.font(.subheadline.weight(.medium)).frame(minHeight: 44)
-            if !checked.isEmpty {
-                Text("已检查 \(checked.count) 个版本 · \(playable.count) 个已验证可播")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.bottom, 5)
-    }
-
     private func resetChecks() {
         checking?.cancel()
         checking = nil
-        restricted.removeAll()
-        checked.removeAll()
+        checkedFirstPage = false
         playable.removeAll()
-        filtering = false
     }
 
-    private func verify(_ songs: [Track], automatic: Bool = false) {
-        if !automatic { editing = false }
+    private func verify(_ songs: [Track]) {
         let limited = store.connection.constrained || store.connection.mobile
-        if checked.count >= songs.count { resetChecks() }
+        let batch = PlaybackCheckBatch.automatic(in: songs, limited: limited)
         let preferences = store.settings
         checking = Task { @MainActor in
-            var info: [String: CloudAudio] = [:]
             if !store.connection.offline, preferences.active.contains(where: { $0.id == "wy" }) {
-                let ids = songs.compactMap { $0.online?.source == "wy" ? $0.online?.songID : nil }
+                let ids = batch.compactMap { $0.online?.source == "wy" ? $0.online?.songID : nil }
                 let low = preferences.quality == .standard || (preferences.quality == .auto && store.connection.constrained)
-                info = await CloudAudioLookup.shared.batch(ids, standard: low)
-                guard !Task.isCancelled else { return }
-                if !lxSources.contains("wy") && !preferences.endpointSources.contains("wy") {
-                    for (id, status) in info where status == .restricted { restricted.insert("wy:" + id) }
-                }
+                _ = await CloudAudioLookup.shared.batch(ids, standard: low)
             }
-            let batch = PlaybackCheckBatch.suggested(in: songs, offers: info, direct: supported,
-                                                      checked: checked, limited: limited)
+            var verified = [String: String]()
             for start in stride(from: 0, to: batch.count, by: 2) {
-                if Task.isCancelled { return }
+                guard !Task.isCancelled else { return }
                 let first = batch[start]
                 let second = batch.indices.contains(start + 1) ? batch[start + 1] : nil
                 async let a = check(first, pool: songs)
                 async let b = check(second, pool: songs)
-                let pair = await (a,b)
+                let pair = await (a, b)
                 guard !Task.isCancelled else { return }
-                recordCheck(first, result: pair.0)
-                if let second { recordCheck(second, result: pair.1) }
+                if let key = first.online?.key, let audio = pair.0 { verified[key] = audio.source }
+                if let key = second?.online?.key, let audio = pair.1 { verified[key] = audio.source }
             }
-            if !Task.isCancelled {
-                checking = nil
-                if !automatic && !playable.isEmpty { filtering = true }
-            }
+            guard !Task.isCancelled else { return }
+            checkedFirstPage = true
+            checking = nil
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) { playable = verified }
         }
     }
 
@@ -523,26 +482,16 @@ struct SearchView: View {
                                             offline: store.connection.offline)
     }
 
-    private func recordCheck(_ track: Track, result: ResolvedAudio?) {
-        guard let key = track.online?.key else { return }
-        checked.insert(key)
-        if let result {
-            let source = lines.first { $0.id == result.source }?.name ?? result.source
-            playable[key] = result.downloaded || result.source == track.online?.source ? result.label : source + " · " + result.label
-        }
-    }
-
     private func searchStatus(count: Int) -> some View {
         HStack(spacing: 8) {
             Text("在线音乐").font(.headline)
             if count > 0 {
                 Text("\(count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if let blocked = lines.first(where: { request.targets.contains($0.id) && pages[$0.id]?.limited == true }) {
-                Text(blocked.name + "搜索限流").font(.caption).foregroundStyle(.secondary)
-            }
             Spacer()
-            if !loading.isEmpty {
+            if checking != nil {
+                ProgressView().controlSize(.mini).accessibilityLabel("正在验证可播放的歌曲")
+            } else if !loading.isEmpty {
                 ProgressView().controlSize(.small).tint(.paper)
                 Button("停止") {
                     if case .next(let number, _) = action {
@@ -604,34 +553,13 @@ struct SearchView: View {
         }.frame(maxWidth: .infinity).padding(.vertical, 36)
     }
 
-    private func sourceBadge(_ source: String, key: String?) -> some View {
-        let quality = key.flatMap { playable[$0] }
-        return HStack(spacing: 5) {
-            Text(lines.first { $0.id == source }?.name ?? source)
-                .foregroundStyle(Color.muted)
-            if let quality {
-                Text("已验证 · " + quality)
-                    .foregroundStyle(Color.paper)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.charcoal, in: Capsule())
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.85)))
-            } else if let key, restricted.contains(key) {
-                Text("此线路受限").foregroundStyle(.secondary)
-            } else if let key, checked.contains(key) {
-                Text("暂未匹配到可播版本").foregroundStyle(.secondary)
-            } else if !supported.contains(source) {
-                Text(lines.contains { supported.contains($0.id) } ? "可匹配其他线路" : "仅搜索")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
-        .animation(reduceMotion ? nil : MusicStyle.spring, value: quality)
-    }
-
     private func row(_ track: Track, in collection: [Track], matches: [Track]) -> some View {
         let saved = track.online == nil ? track : store.saved(track)
         let favorite = saved.map { store.library.isFavorite($0) } ?? false
-        let source = track.online?.source
+        let verified = PlaybackCheckBatch.isVerified(track, playable: playable)
+        let source = track.online.flatMap { playable[$0.key] ?? $0.source } ?? ""
+        let sourceName = lines.first { $0.id == source }?.name ?? source
+        let artist = track.artist.isEmpty ? "未知歌手" : track.artist
         return HStack(spacing: 5) {
             Button {
                 store.changeHistory { $0.record(term) }
@@ -642,11 +570,13 @@ struct SearchView: View {
                     SearchCover(track: saved ?? track, remote: store.connection.constrained ? nil : track.online?.cover)
                         .frame(width: 54, height: 54)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .opacity(verified ? 1 : 0.65)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).font(.body.weight(.medium)).lineLimit(1)
-                        Text(track.artist.isEmpty ? "未知歌手" : track.artist)
-                            .foregroundStyle(.secondary).font(.subheadline).lineLimit(1)
-                        if let source { sourceBadge(source, key: track.online?.key) }
+                            .foregroundStyle(verified ? Color.white : Color.white.opacity(0.42))
+                        Text(sourceName.isEmpty ? artist : artist + " · " + sourceName)
+                            .foregroundStyle(.white.opacity(verified ? 0.6 : 0.28))
+                            .font(.subheadline).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     if track.duration.isFinite && track.duration > 0 {
                         Text(TimeLabel.text(track.duration))
@@ -737,12 +667,10 @@ struct SearchView: View {
         let local = await MusicSearch.localSuggestions(search.term, history: history, library: library)
         guard request == search, !Task.isCancelled else { return }
         completions = local
-        guard !store.connection.offline, search.enabled.contains("wy"),
-              let remote = try? await CatalogSearch.suggestions(search.term),
+        guard MusicSearch.Query(search.term).allowsOnlineSuggestions, !store.connection.offline, search.enabled.contains("wy"),
+              let remote = try? await CatalogSearch.suggestionCandidates(search.term),
               request == search, !Task.isCancelled else { return }
-        let keys = Set(local.map(\.id))
-        let online = MusicSearch.suggestions(search.term, history: [], library: [], remote: remote)
-        completions = local + online.filter { !keys.contains($0.id) }
+        completions = MusicSearch.completions(search.term, local: local, remote: remote)
     }
 
     private func run(_ search: SearchRequest) async {
@@ -814,11 +742,11 @@ struct SearchView: View {
 
     private func verifyFirstPage(_ search: SearchRequest) {
         guard !Task.isCancelled, request == search, !online.isEmpty, !search.action.stopped,
-              checking == nil, checked.isEmpty, !store.connection.offline,
+              checking == nil, !checkedFirstPage, !store.connection.offline,
               lines.contains(where: { supported.contains($0.id) }) else { return }
         // Allow a small audio check only after a committed query.
         guard search.action != .typing else { return }
-        verify(online, automatic: true)
+        verify(online)
     }
 }
 

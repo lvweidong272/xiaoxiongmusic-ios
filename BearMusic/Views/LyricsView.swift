@@ -1,4 +1,6 @@
+import CoreText
 import SwiftUI
+import UIKit
 
 struct LyricsView: View {
     let track: Track
@@ -16,6 +18,8 @@ struct LyricsView: View {
 
     private var offset: Double { store.library.lyricOffsetSeconds(for: track) }
     private var highlighted: Int? { lyrics.index(at: Lyrics.adjustedTime(time, offset: offset)) }
+    private var followedLine: Int? { browsing ? nil : highlighted ?? 0 }
+    private var lyricAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: LyricFocus.duration) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -132,8 +136,8 @@ struct LyricsView: View {
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 24) {
                     ForEach(lyrics.plainLines.indices, id: \.self) { index in
-                        Text(lyrics.plainLines[index]).font(.system(size: 19, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.84)).lineSpacing(7)
+                        Text(lyrics.plainLines[index]).font(.system(size: LyricFocus.fontSize, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.84)).lineSpacing(LyricFocus.lineSpacing)
                             .simultaneousGesture(interaction(tap: {}))
                     }
                 }
@@ -211,7 +215,7 @@ struct LyricsView: View {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 19) {
                         ForEach(lyrics.lines.indices, id: \.self) { index in
-                            row(index, using: proxy).id(index)
+                            row(index, width: geo.size.width).id(index)
                         }
                     }
                     .padding(.top, max(0, geo.size.height * readingAnchor.y - 12))
@@ -223,17 +227,14 @@ struct LyricsView: View {
                 .onAppear {
                     if !browsing { proxy.scrollTo(highlighted ?? 0, anchor: readingAnchor) }
                 }
-                .onChange(of: highlighted) { _, index in
-                    if !browsing && !scrolling { center(index ?? 0, using: proxy) }
-                }
-                .onChange(of: browsing) { _, reading in
-                    if !reading { center(highlighted ?? 0, using: proxy) }
+                .onChange(of: followedLine) { _, index in
+                    if let index, !scrolling { center(index, using: proxy) }
                 }
             }
         }
     }
 
-    private func row(_ index: Int, using proxy: ScrollViewProxy) -> some View {
+    private func row(_ index: Int, width: CGFloat) -> some View {
         let line = lyrics.lines[index]
         let current = !browsing && index == highlighted
         let focus = LyricFocus(index: index, current: browsing ? nil : highlighted, browsing: browsing, reduceMotion: reduceMotion)
@@ -241,17 +242,15 @@ struct LyricsView: View {
             browsing = false
             feedback &+= 1
             seek(max(0, line.time - offset))
-            center(index, using: proxy)
         }
-        return Text(line.text)
-            .font(.system(size: current ? 25 : 18, weight: current ? .bold : .medium))
-            .multilineTextAlignment(.leading).lineSpacing(current ? 9 : 7)
-            .foregroundStyle(current ? Color.white : Color(red: 1, green: 0.975, blue: 0.95))
+        return LyricText(text: line.text, width: width, current: current)
+            .equatable()
+            .foregroundStyle(.white)
             .opacity(focus.opacity)
-            .shadow(color: .white.opacity(current && !reduceMotion ? 0.14 : 0), radius: 5)
+            .scaleEffect(focus.scale, anchor: .leading)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : MusicStyle.spring, value: highlighted)
+            .animation(lyricAnimation, value: current)
             .simultaneousGesture(interaction(tap: jump))
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
@@ -262,8 +261,43 @@ struct LyricsView: View {
     }
 
     private func center(_ index: Int, using proxy: ScrollViewProxy) {
-        withAnimation(reduceMotion ? nil : MusicStyle.spring) {
+        withAnimation(lyricAnimation) {
             proxy.scrollTo(index, anchor: readingAnchor)
         }
+    }
+}
+
+private struct LyricText: View, Equatable {
+    let text: String
+    let width: CGFloat
+    let current: Bool
+
+    // Take the same break points for both weights, reserving room for the leading-edge zoom.
+    private var wrapped: String {
+        let source = text as NSString
+        let typesetters = [UIFont.Weight.bold, .semibold].map { weight in
+            let font = UIFont.systemFont(ofSize: LyricFocus.fontSize, weight: weight)
+            let value = NSAttributedString(string: text, attributes: [.font: font])
+            return CTTypesetterCreateWithAttributedString(value as CFAttributedString)
+        }
+        let available = Double(width / LyricFocus.activeScale)
+        var offset = 0, rows = [String]()
+        while offset < source.length {
+            guard let length = typesetters.map({ CTTypesetterSuggestLineBreak($0, offset, available) }).min(),
+                  length > 0 else { return text }
+            let row = source.substring(with: NSRange(location: offset, length: length))
+            rows.append(row.trimmingCharacters(in: .newlines))
+            offset += length
+        }
+        return rows.joined(separator: "\n")
+    }
+
+    var body: some View {
+        Text(wrapped)
+            .font(.system(size: LyricFocus.fontSize, weight: current ? .bold : .semibold))
+            .multilineTextAlignment(.leading)
+            .lineSpacing(LyricFocus.lineSpacing)
+            .fixedSize()
+            .accessibilityLabel(text)
     }
 }

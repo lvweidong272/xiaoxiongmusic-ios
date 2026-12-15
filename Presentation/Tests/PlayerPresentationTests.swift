@@ -6,6 +6,26 @@ import XCTest
 #endif
 
 final class PlayerPresentationTests: XCTestCase {
+    func testLyricsUseFixedMetricsAndReduceMotionDisablesZoom() throws {
+        XCTAssertEqual(LyricFocus.fontSize, 22)
+        XCTAssertEqual(LyricFocus.lineSpacing, 7)
+        XCTAssertEqual(LyricFocus.duration, 0.36)
+        XCTAssertEqual(LyricFocus(index: 1, current: 1, browsing: false, reduceMotion: false).scale, 1.04)
+        XCTAssertEqual(LyricFocus(index: 0, current: 1, browsing: false, reduceMotion: false).scale, 1)
+        XCTAssertEqual(LyricFocus(index: 1, current: 1, browsing: false, reduceMotion: true).scale, 1)
+        #if SWIFT_PACKAGE
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let view = try String(contentsOf: root.appendingPathComponent("BearMusic/Views/LyricsView.swift"), encoding: .utf8)
+        XCTAssertFalse(view.contains(".spring"))
+        XCTAssertTrue(view.contains(".easeInOut(duration: LyricFocus.duration)"))
+        XCTAssertTrue(view.contains("withAnimation(lyricAnimation)"))
+        XCTAssertTrue(view.contains("size: LyricFocus.fontSize, weight: current ? .bold : .semibold"))
+        XCTAssertTrue(view.contains(".lineSpacing(LyricFocus.lineSpacing)"))
+        XCTAssertFalse(view.contains("size: current ?"))
+        XCTAssertFalse(view.contains(".lineSpacing(current ?"))
+        #endif
+    }
+
     func testPressIsBoundedAndReducedMotionNeverScales() {
         XCTAssertEqual(PlayerMotion.scale(pressed: true, reduced: false, target: 0.7), 0.93)
         XCTAssertEqual(PlayerMotion.scale(pressed: true, reduced: false, target: 0.99), 0.96)

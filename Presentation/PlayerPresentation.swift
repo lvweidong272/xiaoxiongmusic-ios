@@ -66,6 +66,10 @@ extension CoverTravel {
 }
 
 struct LyricFocus {
+    static let fontSize: CGFloat = 22
+    static let lineSpacing: CGFloat = 7
+    static let duration = 0.36
+    static let activeScale: CGFloat = 1.04
     let opacity: Double
     let scale: CGFloat
 
@@ -73,7 +77,7 @@ struct LyricFocus {
         let distance = abs(index - (current ?? 0))
         let strength = 1 / Double(max(1, distance))
         opacity = current == index ? 1 : browsing ? 0.78 : 0.36 + 0.04 * strength
-        scale = reduceMotion || current == index ? 1 : 0.72
+        scale = !reduceMotion && current == index ? Self.activeScale : 1
     }
 }
 

@@ -1,9 +1,12 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SourceSettingsView: View {
     @EnvironmentObject private var store: MusicStore
     @State private var showingFiles = false
+    @State private var showingPaste = false
+    @State private var pastedReview: SourceImport?
     @State private var initialized = false
     @State private var address = ""
     @State private var endpoint = ""
@@ -58,23 +61,45 @@ struct SourceSettingsView: View {
         }
         .navigationTitle("音源与播放")
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.json, .javaScript, .plainText, .data]) { result in
+        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.javaScript, .json, .plainText, .sourceCode, .item]) { result in
             switch result {
             case .success(let url):
-                run(.reading) {
-                    let text = try await SourceImport.read(url)
-                    try await review(text, from: nil)
-                }
+                readFile(url)
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled { store.message = "无法打开所选文件，请重新选择。" }
             }
         }
-        .navigationDestination(item: $pending) { item in
-            SourceImportReview(item: item) {
-                guard pending?.id == item.id else { return }
-                pending = nil
-                install(item)
+        .sheet(isPresented: $showingPaste, onDismiss: {
+            // Wait for the editor to finish dismissing before presenting the review.
+            if let pastedReview {
+                pending = pastedReview
+                self.pastedReview = nil
             }
+        }) {
+            ScriptEditor { code in
+                let review = try store.lx.preview(code, from: nil)
+                pastedReview = SourceImport(reviews: [review], subscription: nil, failed: [])
+            }
+        }
+        .sheet(item: $pending) { item in
+            NavigationStack {
+                SourceImportReview(item: item) {
+                    guard pending?.id == item.id else { return }
+                    pending = nil
+                    install(item)
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { pending = nil }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .onChange(of: readySourceFile, initial: true) { _, url in
+            guard let url else { return }
+            store.pendingSourceFile = nil
+            readFile(url)
         }
         .alert("音源与播放", isPresented: Binding(
             get: { store.message != nil && pending == nil },
@@ -116,9 +141,21 @@ struct SourceSettingsView: View {
             usage = await AudioCache.shared.sizeMB()
         }
         .onDisappear {
-            // Pushing a review page is part of the same operation. Only
-            // cancel outstanding requests when leaving settings itself.
-            if pending == nil && !showingFiles { cancel() }
+            if store.path.last != .sources && activity != .installing { cancel() }
+        }
+    }
+
+    private var readySourceFile: URL? {
+        guard store.path.last == .sources, !showingFiles, !showingPaste, pastedReview == nil,
+              pending == nil, confirm == nil, activity == nil, store.message == nil else { return nil }
+        return store.pendingSourceFile
+    }
+
+    private func readFile(_ url: URL) {
+        addressFocused = false
+        run(.reading) {
+            let text = try await SourceImport.read(url)
+            try await review(text, from: nil)
         }
     }
 
@@ -223,6 +260,16 @@ struct SourceSettingsView: View {
                 showingFiles = true
             } label: {
                 Label("从文件导入 JSON 或 JS", systemImage: "folder")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(PlayerPressStyle(haptic: true, pressedScale: 0.97))
+            Button {
+                addressFocused = false
+                showingPaste = true
+            } label: {
+                Label("粘贴 JS 脚本代码", systemImage: "doc.on.clipboard")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.8))
                     .frame(minHeight: 44)
@@ -618,9 +665,64 @@ private struct SourceLineRow: View {
     }
 }
 
-private struct SourceImport: Identifiable, Hashable {
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
-    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+private struct ScriptEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var problem: String?
+    let preview: (String) throws -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                Button {
+                    guard let text = UIPasteboard.general.string else {
+                        problem = "剪贴板中没有可读取的文本。"
+                        return
+                    }
+                    guard text.utf8.count <= 1_048_576 else {
+                        problem = SourceConfig.Issue.tooLarge.localizedDescription
+                        return
+                    }
+                    code = text
+                    problem = nil
+                } label: {
+                    Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                }
+                TextEditor(text: $code)
+                    .font(.system(.footnote, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .charcoalCard(radius: 12)
+                    .accessibilityLabel("JS 脚本代码")
+                    .onChange(of: code) { problem = nil }
+                if let problem { Text(problem).font(.footnote).foregroundStyle(.orange) }
+                Button("预览") {
+                    do {
+                        try preview(code)
+                        dismiss()
+                    } catch {
+                        problem = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .foregroundStyle(.black)
+                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding()
+            .background(Color.settingsBase.ignoresSafeArea())
+            .navigationTitle("粘贴 JS 脚本代码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct SourceImport: Identifiable {
 
     enum Kind { case script, config }
     enum Failure: LocalizedError {
@@ -668,16 +770,27 @@ private struct SourceImport: Identifiable, Hashable {
         try await Task.detached(priority: .userInitiated) {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            var data = Data()
-            while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
-                guard data.count + chunk.count <= 1_048_576 else { throw SourceConfig.Issue.tooLarge }
-                data.append(chunk)
+            var coordinationError: NSError?
+            var result: Result<String, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+                result = Result { try readContents(readable) }
             }
-            guard let text = String(data: data, encoding: .utf8) else { throw Failure.encoding }
-            return text
+            if let coordinationError { throw coordinationError }
+            guard let result else { throw CocoaError(.fileReadUnknown) }
+            return try result.get()
         }.value
+    }
+
+    private static func readContents(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: min(65_536, 1_048_577 - data.count)), !chunk.isEmpty {
+            guard data.count + chunk.count <= 1_048_576 else { throw SourceConfig.Issue.tooLarge }
+            data.append(chunk)
+        }
+        guard let text = String(data: data, encoding: .utf8) else { throw Failure.encoding }
+        return text
     }
 }
 

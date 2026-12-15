@@ -526,7 +526,7 @@ struct PlayerScreen: View {
 
     private func toggleLyrics() {
         feedback &+= 1
-        withAnimation(reduceMotion ? nil : MusicStyle.spring) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: LyricFocus.duration)) {
             showingLyrics.toggle()
         }
     }

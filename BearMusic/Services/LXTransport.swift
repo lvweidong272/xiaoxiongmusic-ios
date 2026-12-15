@@ -48,6 +48,16 @@ struct LXTransport: Sendable {
         return try await checkedURL(target.absoluteString)
     }
 
+    private static func allowsWorkerHeader(_ key: String) -> Bool {
+        // Some upstream servers normalize underscores to hyphens.
+        let name = key.replacingOccurrences(of: "_", with: "-")
+        let reserved = ["host", "content-length", "connection", "keep-alive", "transfer-encoding",
+                        "te", "trailer", "upgrade", "via", "forwarded", "expect", "x-forwarded",
+                        "x-real-ip", "x-http-method-override", "x-http-method", "x-method-override"]
+        return !reserved.contains(name) && !name.hasPrefix("x-forwarded-") &&
+            !name.hasPrefix("proxy-") && !name.hasPrefix("sec-")
+    }
+
     func perform(_ input: LXRequest, fromWorker: Bool = false) async throws -> LXResponse {
         guard ["GET", "POST", "HEAD"].contains(input.method),
               input.headers.count <= 20, (input.body?.utf8.count ?? 0) <= 262_144 else {
@@ -67,7 +77,6 @@ struct LXTransport: Sendable {
         }
         var url = try await checkedURL(address)
         let allowed = ["accept", "accept-language", "content-type", "user-agent", "x-requested-with", "referer", "origin"]
-        let workerHeaders = ["accept-encoding", "cache-control", "cookie", "authorization", "pragma", "range", "if-none-match"]
         var seen = Set<String>()
         let deadline = TimeInterval(min(12_000, max(250, input.timeout))) / 1_000
         for hop in 0...3 {
@@ -79,19 +88,20 @@ struct LXTransport: Sendable {
                 if input.method == "POST" { request.httpBody = input.body?.data(using: .utf8) }
                 for (field, value) in input.headers {
                     let key = field.lowercased()
-                    let custom = key.hasPrefix("x-") && key.count > 2
-                    guard field.utf8.count <= 96, field.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+                    guard (1...96).contains(field.utf8.count),
+                          field.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
                           seen.insert(key).inserted,
-                          allowed.contains(key) || (fromWorker && (custom || workerHeaders.contains(key))),
+                          allowed.contains(key) || (fromWorker && Self.allowsWorkerHeader(key)),
                           value.utf8.count <= 2_048,
                           value.rangeOfCharacter(from: .controlCharacters) == nil else { throw LXError.blocked }
                     request.setValue(value, forHTTPHeaderField: field)
                 }
             }
             var response = try await send(request)
+            response.headers = response.headers.reduce(into: [:]) { $0[$1.key.lowercased()] = $1.value }
             guard [301, 302, 303, 307, 308].contains(response.statusCode) else {
                 response.headers = response.headers.filter {
-                    ["content-type", "content-length", "date", "cache-control"].contains($0.key.lowercased())
+                    ["content-type", "content-length", "date", "cache-control"].contains($0.key)
                 }
                 return response
             }

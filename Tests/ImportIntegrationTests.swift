@@ -9,6 +9,25 @@ final class ImportIntegrationTests: XCTestCase {
         return path
     }
 
+    func testCoordinatedSourceReadRejectsNonUTF8AndOversizedFiles() async throws {
+        let folder = try tempFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("音源.js")
+        let script = "// 预览\n/* @name 测试 */"
+        try Data(script.utf8).write(to: file)
+        let read = try await SourceImport.read(file)
+        XCTAssertEqual(read, script)
+        try Data([0xff, 0xfe, 0x41]).write(to: file)
+        do { _ = try await SourceImport.read(file); XCTFail("Accepted non-UTF-8") }
+        catch SourceImport.Failure.encoding {}
+        try Data(repeating: 65, count: 1_048_576).write(to: file)
+        let exact = try await SourceImport.read(file)
+        XCTAssertEqual(exact.utf8.count, 1_048_576)
+        try Data(repeating: 65, count: 1_048_577).write(to: file)
+        do { _ = try await SourceImport.read(file); XCTFail("Accepted oversized source") }
+        catch SourceConfig.Issue.tooLarge {}
+    }
+
     func testRemoteTrackWithNoDirectoryCanReceiveLocalLyricsAndCover() async throws {
         let root = try tempFolder()
         defer { try? FileManager.default.removeItem(at: root) }
